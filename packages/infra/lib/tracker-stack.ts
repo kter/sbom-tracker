@@ -1,0 +1,274 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { CfnOutput, Duration, RemovalPolicy, Stack, TimeZone, type StackProps } from "aws-cdk-lib";
+import * as apigateway from "aws-cdk-lib/aws-apigatewayv2";
+import { HttpLambdaAuthorizer, HttpLambdaResponseType, HttpUserPoolAuthorizer } from "aws-cdk-lib/aws-apigatewayv2-authorizers";
+import { HttpLambdaIntegration } from "aws-cdk-lib/aws-apigatewayv2-integrations";
+import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
+import { S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
+import * as cognito from "aws-cdk-lib/aws-cognito";
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+import { SqsEventSource } from "aws-cdk-lib/aws-lambda-event-sources";
+import { NodejsFunction, OutputFormat } from "aws-cdk-lib/aws-lambda-nodejs";
+import * as logs from "aws-cdk-lib/aws-logs";
+import * as s3 from "aws-cdk-lib/aws-s3";
+import { BucketDeployment, Source } from "aws-cdk-lib/aws-s3-deployment";
+import { SqsDestination } from "aws-cdk-lib/aws-s3-notifications";
+import { Schedule, ScheduleExpression } from "aws-cdk-lib/aws-scheduler";
+import { LambdaInvoke } from "aws-cdk-lib/aws-scheduler-targets";
+import { Topic } from "aws-cdk-lib/aws-sns";
+import { EmailSubscription } from "aws-cdk-lib/aws-sns-subscriptions";
+import * as sqs from "aws-cdk-lib/aws-sqs";
+import type { Construct } from "constructs";
+
+const repoRoot = join(import.meta.dirname, "../../..");
+const sbomPrefix = "sboms/";
+const ingestTimeout = Duration.seconds(120);
+const analyzeTimeout = Duration.seconds(300);
+const localhostOrigin = "http://localhost:5173";
+
+export class TrackerStack extends Stack {
+  constructor(scope: Construct, id: string, props?: StackProps) {
+    super(scope, id, props);
+
+    const domainPrefix: unknown = this.node.tryGetContext("cognitoDomainPrefix");
+    if (typeof domainPrefix !== "string" || !domainPrefix.trim()) {
+      throw new Error("Missing required CDK context 'cognitoDomainPrefix'. Set it with -c cognitoDomainPrefix=<prefix>.");
+    }
+
+    const table = new dynamodb.Table(this, "Tracker", {
+      partitionKey: { name: "PK", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "SK", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: false },
+      encryption: dynamodb.TableEncryption.DEFAULT,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    table.addGlobalSecondaryIndex({
+      indexName: "GSI1",
+      partitionKey: { name: "GSI1PK", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "GSI1SK", type: dynamodb.AttributeType.STRING },
+      projectionType: dynamodb.ProjectionType.ALL,
+    });
+
+    const sbomBucket = new s3.Bucket(this, "SbomBucket", {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      lifecycleRules: [{ prefix: sbomPrefix, expiration: Duration.days(30) }],
+      removalPolicy: RemovalPolicy.DESTROY,
+      autoDeleteObjects: true,
+    });
+
+    const ingest = this.createQueue("Ingest", ingestTimeout);
+    const analyze = this.createQueue("Analyze", analyzeTimeout);
+    sbomBucket.addEventNotification(s3.EventType.OBJECT_CREATED, new SqsDestination(ingest.queue), {
+      prefix: sbomPrefix,
+      suffix: ".json",
+    });
+
+    const notifyTopic = new Topic(this, "NotifyTopic");
+    const notifyEmail: unknown = this.node.tryGetContext("notifyEmail");
+    if (typeof notifyEmail === "string" && notifyEmail.trim()) {
+      notifyTopic.addSubscription(new EmailSubscription(notifyEmail.trim()));
+    }
+
+    const tableEnv = { TABLE_NAME: table.tableName };
+    const bucketEnv = { BUCKET_NAME: sbomBucket.bucketName };
+    const queueEnv = { ANALYZE_QUEUE_URL: analyze.queue.queueUrl };
+
+    const apiHandler = this.createHandler("Api", Duration.seconds(10), 512, { ...tableEnv, ...bucketEnv });
+    table.grantReadWriteData(apiHandler);
+    sbomBucket.grantPut(apiHandler, `${sbomPrefix}*`);
+
+    const authorizerHandler = this.createHandler("Authorizer", Duration.seconds(5), 256, tableEnv);
+    table.grantReadData(authorizerHandler);
+
+    const ingestHandler = this.createHandler("Ingest", ingestTimeout, 1024, {
+      ...tableEnv,
+      ...bucketEnv,
+      ...queueEnv,
+    });
+    table.grantReadWriteData(ingestHandler);
+    sbomBucket.grantRead(ingestHandler, `${sbomPrefix}*`);
+    analyze.queue.grantSendMessages(ingestHandler);
+    ingestHandler.addEventSource(new SqsEventSource(ingest.queue, {
+      batchSize: 1,
+      reportBatchItemFailures: true,
+    }));
+
+    const analyzeHandler = this.createHandler("Analyze", analyzeTimeout, 512, {
+      ...tableEnv,
+      NOTIFY_TOPIC_ARN: notifyTopic.topicArn,
+    });
+    table.grantReadWriteData(analyzeHandler);
+    notifyTopic.grantPublish(analyzeHandler);
+    analyzeHandler.addEventSource(new SqsEventSource(analyze.queue, {
+      batchSize: 1,
+      reportBatchItemFailures: true,
+      maxConcurrency: 2,
+    }));
+
+    const rescanHandler = this.createHandler("Rescan", Duration.seconds(300), 256, { ...tableEnv, ...queueEnv });
+    table.grantReadData(rescanHandler);
+    analyze.queue.grantSendMessages(rescanHandler);
+    new Schedule(this, "DailyRescan", {
+      schedule: ScheduleExpression.expression("cron(0 18 * * ? *)", TimeZone.ETC_UTC),
+      target: new LambdaInvoke(rescanHandler, { retryAttempts: 2 }),
+    });
+
+    const webBucket = new s3.Bucket(this, "WebBucket", {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      removalPolicy: RemovalPolicy.DESTROY,
+      autoDeleteObjects: true,
+    });
+    const distribution = new cloudfront.Distribution(this, "WebDistribution", {
+      defaultBehavior: {
+        origin: S3BucketOrigin.withOriginAccessControl(webBucket),
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      },
+      defaultRootObject: "index.html",
+      errorResponses: [403, 404].map((httpStatus) => ({
+        httpStatus,
+        responseHttpStatus: 200,
+        responsePagePath: "/index.html",
+      })),
+      priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
+    });
+    const webUrl = `https://${distribution.distributionDomainName}`;
+
+    const userPool = new cognito.UserPool(this, "UserPool", {
+      selfSignUpEnabled: false,
+      accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      signInAliases: { email: true },
+      standardAttributes: { email: { required: true } },
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const spaRedirectUrls = [`${webUrl}/`, `${localhostOrigin}/`];
+    const userPoolClient = userPool.addClient("WebClient", {
+      generateSecret: false,
+      oAuth: {
+        // The SPA sends the PKCE challenge and verifier with the authorization code flow.
+        flows: { authorizationCodeGrant: true },
+        scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+        callbackUrls: spaRedirectUrls,
+        logoutUrls: spaRedirectUrls,
+      },
+    });
+    const userPoolDomain = userPool.addDomain("Domain", {
+      cognitoDomain: { domainPrefix },
+    });
+    const cognitoDomain = userPoolDomain.baseUrl();
+
+    const httpApi = new apigateway.HttpApi(this, "HttpApi", {
+      createDefaultStage: false,
+      corsPreflight: {
+        allowOrigins: [webUrl, localhostOrigin],
+        allowHeaders: ["authorization", "content-type"],
+        allowMethods: [
+          apigateway.CorsHttpMethod.GET,
+          apigateway.CorsHttpMethod.POST,
+          apigateway.CorsHttpMethod.PATCH,
+          apigateway.CorsHttpMethod.DELETE,
+          apigateway.CorsHttpMethod.OPTIONS,
+        ],
+      },
+    });
+    new apigateway.HttpStage(this, "DefaultStage", {
+      httpApi,
+      autoDeploy: true,
+      throttle: { rateLimit: 20, burstLimit: 40 },
+    });
+    const apiIntegration = new HttpLambdaIntegration("ApiIntegration", apiHandler);
+    httpApi.addRoutes({
+      path: "/v1/{proxy+}",
+      methods: [apigateway.HttpMethod.ANY],
+      integration: apiIntegration,
+      authorizer: new HttpLambdaAuthorizer("ApiKeyAuthorizer", authorizerHandler, {
+        responseTypes: [HttpLambdaResponseType.SIMPLE],
+        identitySource: ["$request.header.x-api-key"],
+        resultsCacheTtl: Duration.minutes(5),
+      }),
+    });
+    httpApi.addRoutes({
+      path: "/ui/{proxy+}",
+      methods: [apigateway.HttpMethod.ANY],
+      integration: apiIntegration,
+      authorizer: new HttpUserPoolAuthorizer("UserPoolAuthorizer", userPool, {
+        userPoolClients: [userPoolClient],
+      }),
+    });
+
+    const apiUrl = httpApi.apiEndpoint;
+    const { userPoolId } = userPool;
+    const { userPoolClientId } = userPoolClient;
+    const webDist = join(repoRoot, "packages/web/dist");
+    if (existsSync(webDist)) {
+      new BucketDeployment(this, "WebDeployment", {
+        destinationBucket: webBucket,
+        sources: [
+          Source.asset(webDist),
+          Source.jsonData("config.json", { apiUrl, region: this.region, userPoolId, userPoolClientId, cognitoDomain }),
+        ],
+        distribution,
+        distributionPaths: ["/*"],
+      });
+    }
+
+    const outputs = {
+      ApiUrl: apiUrl,
+      WebUrl: webUrl,
+      UserPoolId: userPoolId,
+      UserPoolClientId: userPoolClientId,
+      CognitoDomain: cognitoDomain,
+      SbomBucketName: sbomBucket.bucketName,
+      NotifyTopicArn: notifyTopic.topicArn,
+      IngestDLQUrl: ingest.dlq.queueUrl,
+      AnalyzeDLQUrl: analyze.dlq.queueUrl,
+    };
+    for (const [name, value] of Object.entries(outputs)) {
+      new CfnOutput(this, name, { value });
+    }
+  }
+
+  private createQueue(id: string, consumerTimeout: Duration) {
+    const dlq = new sqs.Queue(this, `${id}DLQ`, {
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      retentionPeriod: Duration.days(14),
+    });
+    const queue = new sqs.Queue(this, `${id}Queue`, {
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      visibilityTimeout: Duration.seconds(consumerTimeout.toSeconds() * 6),
+      deadLetterQueue: { queue: dlq, maxReceiveCount: 5 },
+    });
+    return { queue, dlq };
+  }
+
+  private createHandler(id: string, timeout: Duration, memorySize: number, environment: Record<string, string>) {
+    return new NodejsFunction(this, id, {
+      entry: join(repoRoot, "packages/functions/src/handlers", `${id.toLowerCase()}.ts`),
+      handler: "handler",
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.ARM_64,
+      projectRoot: repoRoot,
+      depsLockFilePath: join(repoRoot, "package-lock.json"),
+      timeout,
+      memorySize,
+      environment: { NODE_OPTIONS: "--enable-source-maps", ...environment },
+      logGroup: new logs.LogGroup(this, `${id}LogGroup`, {
+        retention: logs.RetentionDays.TWO_WEEKS,
+        removalPolicy: RemovalPolicy.DESTROY,
+      }),
+      bundling: {
+        format: OutputFormat.ESM,
+        target: "node22",
+        minify: true,
+        sourceMap: true,
+        banner: "import { createRequire } from 'module'; const require = createRequire(import.meta.url);",
+      },
+    });
+  }
+}
