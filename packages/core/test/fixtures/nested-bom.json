@@ -1,0 +1,53 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "tracker",
+      "version": "1.0.0",
+      "purl": "pkg:npm/tracker@1.0.0",
+      "bom-ref": "root",
+      "components": [{ "type": "library", "name": "metadata-only" }]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "parent",
+      "version": "2.0.0",
+      "purl": "pkg:npm/parent@2.0.0?repository_url=https%3A%2F%2Fexample.com#src",
+      "bom-ref": "parent-first",
+      "licenses": [{ "license": { "id": "MIT" } }],
+      "components": [
+        {
+          "type": "library",
+          "name": "child",
+          "version": "3.0.0",
+          "purl": "pkg:npm/child@3.0.0",
+          "licenses": [{ "expression": "MIT OR Apache-2.0" }],
+          "components": [
+            { "type": "library", "group": "internal", "name": "helper", "version": "4.0.0" }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "parent",
+      "version": "2.0.0",
+      "purl": "pkg:npm/parent@2.0.0",
+      "bom-ref": "parent-duplicate",
+      "components": [
+        {
+          "type": "library",
+          "name": "sibling",
+          "licenses": [{ "license": { "name": "Internal license" } }]
+        }
+      ]
+    },
+    { "type": "library", "group": "internal", "name": "helper", "version": "4.0.0" },
+    { "type": "library", "group": "internal", "name": "helper", "version": "5.0.0" }
+  ]
+}
