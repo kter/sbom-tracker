@@ -54,7 +54,13 @@ Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は
 | Vulnerability（OSV のキャッシュ） | `VULN#{vulnId}` | `META` | — | — |
 | ApiKey | `APIKEY#{sha256(key)}` | `META` | `APIKEYS` | `{createdAt}` |
 
-- Finding の状態は `open` / `resolved`（SBOM からコンポーネントが消えた） / `suppressed`（手動）
+| ProjectName（名前と版の一意性を守る番兵） | `PROJECTNAME#{sha256(name,version)}` | `META` | — | — |
+
+- Finding の状態は `open` / `resolved`（SBOM からコンポーネントが消えた、または OSV が報告しなくなった） / `suppressed`（手動）。`resolved` はシステムだけが付け外しし、API からの変更は 409 で拒む
+- コンポーネントが消えると `suppressed` の Finding も `resolved` になる。コンポーネントが戻ると `open` で再開し、通知も飛ぶ（抑制は引き継がない）
+- SBOM の取り込みは、Project の `ingestLeaseToken` / `ingestLeaseUntil` でプロジェクト単位に排他する。S3 の `eventTime` が `lastBomAt` より古い SBOM は取り込まない
+- 通知は Finding の `pendingNotification` トークンで少なくとも一度の送信を保証する。SNS への送信が失敗したら、元の SQS メッセージを失敗扱いにして再試行させる
+- SQS の二つのキューには DLQ（`maxReceiveCount`）を付け、可視性タイムアウトを Lambda のタイムアウト以上にする。解析できないメッセージはここに落ちる
 - 再スキャンは Package 単位で行い、結果を GSI1 の `PURL#` 逆引きで各プロジェクトの Finding に展開する
 - 少人数利用を前提に、`PURLS` のホットパーティションは許容する
 
