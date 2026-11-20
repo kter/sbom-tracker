@@ -17,6 +17,7 @@ CycloneDX の SBOM を受け取り、含まれるパッケージの脆弱性を 
   - Vulnerabilities: 取り込んだ脆弱性を重大度や ID で探す
   - Audit: 全プロジェクトの Finding を絞り込み、脆弱性ごとにもまとめる
 - Finding ごとに分析（状態、正当化、対応、詳細、抑制）とコメントを残す。変更は監査履歴として記録される
+- プロジェクトの名前と版を変える、プロジェクトを消す
 
 CycloneDX XML、SPDX、ポリシー評価、ライセンス違反の検知、VEX、CVSS v4 のスコアには対応していない。
 
@@ -28,6 +29,7 @@ CycloneDX XML、SPDX、ポリシー評価、ライセンス違反の検知、VEX
 | `packages/functions` | Lambda ハンドラー（API、取り込み、解析、再スキャン）と DynamoDB アダプター |
 | `packages/infra` | AWS CDK のスタック。デプロイには cdkd を使う |
 | `packages/web` | React の SPA。Cognito でログインする |
+| `packages/e2e` | dev 環境に対する Playwright の E2E テスト |
 | `scripts/deploy.sh` | UI をビルドしてから cdkd でデプロイするスクリプト |
 
 ## 開発
@@ -39,7 +41,10 @@ npm install
 npm run typecheck   # 全パッケージの型チェック
 npm test            # 全パッケージのテスト
 npm run build       # UI のビルド（packages/web/dist）
+npm run e2e -w @sbom-tracker/e2e   # dev 環境に対する E2E（dev の AWS 認証情報が要る）
 ```
+
+GitHub Actions の CI（`.github/workflows/ci.yml`）が、PR と `main` への push のたびに型チェック、テスト、UI のビルド、`cdk synth` を実行する。E2E は dev 環境と AWS の認証情報が要るので CI には含めず、ローカルで実行する。
 
 UI をローカルで動かすときは、デプロイ済みの値を `packages/web/public/config.json` に置いてから `npm run dev -w @sbom-tracker/web` を実行する。値は `https://sbom-tracker.dev.devtools.site/config.json` と同じでよい。`http://localhost:5173` は Cognito のコールバック URL と API の CORS に登録済みなので、ローカルの UI から dev の API とログインがそのまま使える。`config.json` は `.gitignore` に入れてある。
 

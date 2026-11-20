@@ -51,6 +51,18 @@ NOTIFY_EMAIL=<通知先のメールアドレス> npm run deploy
 
 cdkd は CloudFormation を通さずに AWS の API を直接呼ぶ、開発・検証向けのツールだ。本番に出すときや、cdkd で解決できない問題が出たときは、`npx cdkd export` でスタックを CloudFormation に引き渡し、以後は `npx cdk deploy` を使う。cdkd の状態を残したまま `cdk deploy` を実行すると、同じ構成のリソースがもう一組作られ、ドメインのように名前が固定のリソースで失敗する。必ず export を先に行う。
 
+## E2E テスト
+
+`packages/e2e` の Playwright のテストは、デプロイ済みの dev 環境に本物のログインで入り、SBOM の取り込みから分析、プロジェクトの削除までを一通り操作する。テスト用のプロジェクトは最後に自分で消す。
+
+```bash
+scripts/create-e2e-user.sh            # 初回だけ。E2E 用ユーザーを作り、パスワードを SSM に保存する
+npx -w @sbom-tracker/e2e playwright install chromium   # 初回だけ
+npm run e2e -w @sbom-tracker/e2e
+```
+
+E2E 用ユーザーは `e2e@sbom-tracker.invalid` で、パスワードは SSM の `/sbom-tracker/dev/e2e-password`（SecureString）にある。テストは `dev` プロファイルで SSM からパスワードを読み、SBOM を S3 に直接置く。スクリプトをもう一度実行すると、パスワードを作り直す。
+
 ## ユーザーの追加
 
 セルフサインアップは無効にしてある。ユーザーは管理者が作る。
@@ -69,7 +81,7 @@ aws cognito-idp admin-create-user --profile dev --region ap-northeast-1 \
 
 ### 処理できなかったメッセージ
 
-取り込みと解析のキューには DLQ を付けてある。5 回失敗したメッセージは DLQ に移る。
+取り込みと解析のキューには DLQ を付けてある。5 回失敗したメッセージは DLQ に移る。DLQ にメッセージが入ると CloudWatch のアラームが鳴り、通知と同じ SNS トピックからメールが届く。DLQ が空に戻ったときにもメールが届く。
 
 ```bash
 aws sqs get-queue-attributes --profile dev --region ap-northeast-1 \

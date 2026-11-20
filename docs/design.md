@@ -59,7 +59,7 @@ Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は
 - Project の `openFindingCount` は、`open` で抑制していない Finding の数。抑制した Finding は通知しない
 - SBOM の取り込みは、Project の `ingestLeaseToken` / `ingestLeaseUntil` でプロジェクト単位に排他する。S3 の `eventTime` が `lastBomAt` より古い SBOM は取り込まない
 - 通知は Finding の `pendingNotification` トークンで少なくとも一度の送信を保証する。SNS への送信が失敗したら、元の SQS メッセージを失敗扱いにして再試行させる
-- SQS の二つのキューには DLQ（`maxReceiveCount`）を付け、可視性タイムアウトを Lambda のタイムアウト以上にする。解析できないメッセージはここに落ちる
+- SQS の二つのキューには DLQ（`maxReceiveCount`）を付け、可視性タイムアウトを Lambda のタイムアウト以上にする。解析できないメッセージはここに落ちる。DLQ には CloudWatch アラームを付け、SNS トピックに通知する（アラーム 2 つで月 0.2 ドル）
 - 再スキャンは Package 単位で行い、結果を GSI1 の `PURL#` 逆引きで各プロジェクトの Finding に展開する
 - 少人数利用を前提に、`PURLS` のホットパーティションは許容する
 
@@ -74,7 +74,7 @@ Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は
 
 すべて UI 向けで、Cognito の JWT オーソライザーを通る。ルートは GET / POST / PUT / PATCH / DELETE を明示する（`ANY` は OPTIONS にも一致し、CORS のプリフライトをオーソライザーが弾くため）。
 
-- `GET/POST /ui/projects`、`GET /ui/projects/{projectId}`
+- `GET/POST /ui/projects`、`GET/PATCH/DELETE /ui/projects/{projectId}`（名前と版の変更、削除。削除は取り込み中なら 409 で拒み、プロジェクトのパーティションをすべて消す。Package と脆弱性のキャッシュは他のプロジェクトと共有なので残す）
 - `GET /ui/projects/{projectId}/components`、`GET /ui/projects/{projectId}/findings`（`state`、`suppressed`）
 - `GET/PUT /ui/projects/{projectId}/findings/{findingId}/analysis`
 - `GET /ui/components`（`q`）、`GET /ui/component?purl=`
