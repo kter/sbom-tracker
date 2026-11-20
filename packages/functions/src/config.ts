@@ -6,15 +6,6 @@ export function requiredEnv(name: RequiredEnv): string {
   return value;
 }
 
-export function uploadUrlTtlSeconds(): number {
-  const value = process.env.UPLOAD_URL_TTL_SECONDS ?? "900";
-  const seconds = Number(value);
-  if (!/^\d+$/.test(value) || seconds < 1 || seconds > 604800) {
-    throw new Error("UPLOAD_URL_TTL_SECONDS must be an integer from 1 through 604800");
-  }
-  return seconds;
-}
-
 export function osvBaseUrl(): string | undefined {
   const value = process.env.OSV_BASE_URL;
   if (value === undefined) return undefined;

@@ -1,7 +1,7 @@
-import type { APIGatewayProxyEventV2, APIGatewayRequestAuthorizerEventV2, SQSEvent } from "aws-lambda";
+import type { APIGatewayProxyEventV2, SQSEvent } from "aws-lambda";
 import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import type {
-  ApiKey, AuditEntry, Finding, Page, PageOptions, Project, ProjectComponent, TrackedPackage, TrackerRepository, Vulnerability,
+  AuditEntry, Finding, Page, PageOptions, Project, ProjectComponent, TrackedPackage, TrackerRepository, Vulnerability,
 } from "../src/repository.js";
 
 export const timestamp = "2026-11-19T00:00:00.000Z";
@@ -32,7 +32,6 @@ export function memory() {
   const auditTrails = new Map<string, AuditEntry[]>();
   const packages = new Map<string, TrackedPackage>();
   const vulnerabilities = new Map<string, Vulnerability>();
-  const apiKeys = new Map<string, ApiKey>();
   const findingId = (id: string, purl: string, vulnId: string) => JSON.stringify([id, purl, vulnId]);
 
   function storeFinding(finding: Finding) {
@@ -122,7 +121,9 @@ export function memory() {
       const existing = findings.get(key);
       if (!existing || existing.state !== finding.state || existing.updatedAt !== finding.updatedAt ||
           existing.analysisRevision !== finding.analysisRevision) return false;
-      storeFinding({ ...existing, analysis, analysisRevision: timestamp, updatedAt: timestamp });
+      const updated = { ...existing, analysis, analysisRevision: timestamp, updatedAt: timestamp };
+      if (analysis.suppressed && !existing.analysis.suppressed) delete updated.pendingNotification;
+      storeFinding(updated);
       const trail = auditTrails.get(key) ?? [];
       trail.push(...comments.map((comment) => ({ timestamp, commenter, comment })));
       auditTrails.set(key, trail);
@@ -140,16 +141,9 @@ export function memory() {
       const key = ({ published, modified, id }: Vulnerability) => `${published ?? modified}#${id}`;
       return page([...vulnerabilities.values()].sort((a, b) => key(b).localeCompare(key(a))), options);
     },
-    async getApiKey(hash) { return apiKeys.get(hash); },
-    async createApiKey(hash, key) { apiKeys.set(hash, key); },
-    async listApiKeys(options) { return page([...apiKeys.values()], options); },
-    async deleteApiKey(id) {
-      for (const [hash, key] of apiKeys) if (key.keyId === id) return apiKeys.delete(hash);
-      return false;
-    },
   };
 
-  return { repository, projects, components, storeFinding, findings, packages, vulnerabilities, apiKeys };
+  return { repository, projects, components, storeFinding, findings, packages, vulnerabilities };
 }
 
 export function sqs(...messages: [id: string, payload: unknown][]): SQSEvent {
@@ -174,13 +168,5 @@ export function http(
       http: { method, path: rawPath, protocol: "HTTP/1.1", sourceIp: "", userAgent: "" },
     },
     ...options,
-  };
-}
-
-export function auth(headers: APIGatewayRequestAuthorizerEventV2["headers"]): APIGatewayRequestAuthorizerEventV2 {
-  const { requestContext } = http("GET", "/v1/projects/p1/findings");
-  return {
-    version: "2.0", type: "REQUEST", routeArn: "", identitySource: [], routeKey: "$default", cookies: [],
-    rawPath: requestContext.http.path, rawQueryString: "", headers, requestContext,
   };
 }

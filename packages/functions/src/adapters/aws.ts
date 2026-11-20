@@ -1,5 +1,4 @@
-import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { PublishCommand, SNSClient } from "@aws-sdk/client-sns";
 
@@ -12,15 +11,6 @@ export function createSbomReader(bucket: string) {
     if (!Body) throw new Error("Missing S3 object body");
     return Body.transformToString();
   };
-}
-
-export function createUploadPresigner(bucket: string) {
-  const client = new S3Client({ requestChecksumCalculation: "WHEN_REQUIRED" });
-  return (key: string, expiresIn: number): Promise<string> => getSignedUrl(
-    client,
-    new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: "application/json" }),
-    { expiresIn, signableHeaders: new Set(["content-type"]) },
-  );
 }
 
 export function createQueueSender(queueUrl: string) {

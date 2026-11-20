@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { BatchWriteCommand, DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { BatchWriteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import { describe, expect, it, vi } from "vitest";
 import { createDynamoRepository } from "../src/adapters/dynamo-repository.js";
@@ -87,7 +87,6 @@ describe("DynamoRepository", () => {
 
     await expect(repository.listProjects({ nextToken: "!" })).rejects.toBeInstanceOf(InvalidPageToken);
     await expect(repository.listComponents("p1", { nextToken: page.nextToken })).rejects.toBeInstanceOf(InvalidPageToken);
-    await expect(repository.listApiKeys({ nextToken: page.nextToken })).rejects.toBeInstanceOf(InvalidPageToken);
     expect(send).toHaveBeenCalledTimes(2);
   });
 
@@ -265,7 +264,8 @@ describe("DynamoRepository", () => {
       TableName: "Tracker", Key: findingKey,
       ConditionExpression: "#state = :state AND updatedAt = :previousAt AND attribute_not_exists(analysisRevision)",
       UpdateExpression: "SET analysisState = :analysisState, analysisJustification = :justification, " +
-        "analysisResponse = :response, suppressed = :suppressed, analysisRevision = :at, updatedAt = :at REMOVE analysisDetails",
+        "analysisResponse = :response, suppressed = :suppressed, analysisRevision = :at, updatedAt = :at " +
+        "REMOVE analysisDetails, pendingNotification",
       ExpressionAttributeNames: { "#state": "state" },
       ExpressionAttributeValues: {
         ":state": "open", ":previousAt": timestamp, ":at": timestamp, ":analysisState": "IN_TRIAGE",
@@ -363,7 +363,7 @@ describe("DynamoRepository", () => {
     });
   });
 
-  it("caches OSV data and persists API keys by hash without returning it from lists", async () => {
+  it("caches OSV data only when the stored version is older or absent", async () => {
     const { send, repository } = setup();
     const vulnerability = {
       id: "OSV-1", modified: timestamp, aliases: [], severity: "HIGH", cvssVectors: [], references: [], fetchedAt: timestamp,
@@ -372,24 +372,6 @@ describe("DynamoRepository", () => {
     expect(send.mock.calls[0]?.[0].input).toMatchObject({
       Item: { PK: "VULN#OSV-1", SK: "META", GSI1PK: "VULNS", GSI1SK: `${timestamp}#OSV-1`, ...vulnerability },
       ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified",
-    });
-    const key = { keyId: "key-id", name: "ci", createdAt: timestamp, prefix: "sbt_test" };
-    const dbKey = { PK: "APIKEY#hash", SK: "META", GSI1PK: "APIKEYS", GSI1SK: timestamp };
-    await repository.createApiKey("hash", key);
-    expect(send.mock.calls[1]?.[0].input).toEqual({
-      TableName: "Tracker", Item: { ...key, ...dbKey }, ConditionExpression: "attribute_not_exists(PK)",
-    });
-    send.mockResolvedValueOnce({ Items: [{ ...dbKey, ...key }] });
-    expect(await repository.listApiKeys({})).toEqual({ items: [key] });
-    expect(send.mock.calls[2]?.[0].input).toMatchObject({
-      IndexName: "GSI1", ExpressionAttributeValues: { ":partition": "APIKEYS" },
-    });
-    send.mockResolvedValueOnce({ Items: [{ ...dbKey, ...key }] });
-    expect(await repository.deleteApiKey(key.keyId)).toBe(true);
-    expect(send.mock.calls[4]?.[0]).toBeInstanceOf(DeleteCommand);
-    expect(send.mock.calls[4]?.[0].input).toMatchObject({
-      Key: { PK: dbKey.PK, SK: "META" }, ConditionExpression: "keyId = :keyId",
-      ExpressionAttributeValues: { ":keyId": key.keyId },
     });
   });
 

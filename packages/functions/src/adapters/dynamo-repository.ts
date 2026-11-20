@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
-  BatchWriteCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand,
+  BatchWriteCommand, DynamoDBDocumentClient, GetCommand,
   PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import type {
@@ -14,11 +14,11 @@ import type { FindingKey } from "@sbom-tracker/core";
 import { BadRequest } from "../errors.js";
 import { allItems, InvalidPageToken } from "../repository.js";
 import type {
-  ApiKey, AuditEntry, Finding, FindingState, Page, PageOptions, Project, ProjectComponent,
+  AuditEntry, Finding, FindingState, Page, PageOptions, Project, ProjectComponent,
   SuppressionFilter, TrackedPackage, TrackerRepository, Vulnerability,
 } from "../repository.js";
 
-type Command = BatchWriteCommand | DeleteCommand | GetCommand | PutCommand |
+type Command = BatchWriteCommand | GetCommand | PutCommand |
   QueryCommand | TransactWriteCommand | UpdateCommand;
 type Result = Pick<GetCommandOutput, "Item"> &
   Pick<QueryCommandOutput, "Items" | "LastEvaluatedKey"> &
@@ -32,7 +32,6 @@ type Transaction = NonNullable<TransactWriteCommandInput["TransactItems"]>;
 const projectPk = (id: string) => `PROJECT#${id}`;
 const purlPk = (purl: string) => `PURL#${purl}`;
 const vulnPk = (id: string) => `VULN#${id}`;
-const apiKeyPk = (hash: string) => `APIKEY#${hash}`;
 const meta = (PK: string) => ({ PK, SK: "META" });
 const componentKey = (projectId: string, key: string) => ({ PK: projectPk(projectId), SK: `COMP#${key}` });
 const findingPrefix = (purl: string) => `FINDING#${purl}#`;
@@ -169,7 +168,7 @@ export function createDynamoRepository(
   }
 
   async function writeIf(
-    command: DeleteCommand | PutCommand | TransactWriteCommand | UpdateCommand, retryTransactionConflicts = true,
+    command: PutCommand | TransactWriteCommand | UpdateCommand, retryTransactionConflicts = true,
   ) {
     for (let retry = 0; ; retry++) {
       try {
@@ -382,13 +381,17 @@ export function createDynamoRepository(
     writeAnalysis(finding, analysis, { timestamp, commenter, comments }) {
       const prefix = `${auditPrefix(finding)}${timestamp}#`;
       if (Buffer.byteLength(prefix) + 8 > 1024) throw new BadRequest("Finding key is too long to record an audit entry");
+      const remove: string[] = [];
+      if (analysis.details === undefined) remove.push("analysisDetails");
+      if (analysis.suppressed && !finding.analysis.suppressed) remove.push("pendingNotification");
       const actions: Transaction = [{ Update: {
         TableName: tableName, Key: findingKey(finding.projectId, finding),
         ConditionExpression: "#state = :state AND updatedAt = :previousAt AND " +
           (finding.analysisRevision === undefined ? "attribute_not_exists(analysisRevision)" : "analysisRevision = :revision"),
         UpdateExpression: "SET analysisState = :analysisState, analysisJustification = :justification, " +
           "analysisResponse = :response, suppressed = :suppressed, analysisRevision = :at, updatedAt = :at" +
-          (analysis.details === undefined ? " REMOVE analysisDetails" : ", analysisDetails = :details"),
+          (analysis.details === undefined ? "" : ", analysisDetails = :details") +
+          (remove.length ? ` REMOVE ${remove.join(", ")}` : ""),
         ExpressionAttributeNames: { "#state": "state" },
         ExpressionAttributeValues: {
           ":state": finding.state, ":previousAt": finding.updatedAt, ":at": timestamp,
@@ -453,30 +456,6 @@ export function createDynamoRepository(
     listVulnerabilities: (page) => mappedPage(
       { partition: "VULNS", index: true, newestFirst: true }, page, record<Vulnerability>,
     ),
-
-    async getApiKey(hash) {
-      const item = await get(meta(apiKeyPk(hash)));
-      return item && record<ApiKey>(item);
-    },
-    async createApiKey(hash, key) {
-      await send(new PutCommand({
-        TableName: tableName, Item: { ...meta(apiKeyPk(hash)), ...key, GSI1PK: "APIKEYS", GSI1SK: key.createdAt },
-        ConditionExpression: "attribute_not_exists(PK)",
-      }));
-    },
-    listApiKeys: (page) => mappedPage({ partition: "APIKEYS", index: true }, page, record<ApiKey>),
-    async deleteApiKey(keyId) {
-      const query = { partition: "APIKEYS", index: true };
-      for await (const item of allItems((page) => queryPage(query, page))) {
-        if (item.keyId !== keyId) continue;
-        return writeIf(new DeleteCommand({
-          TableName: tableName, Key: { PK: item.PK, SK: item.SK },
-          ConditionExpression: "keyId = :keyId",
-          ExpressionAttributeValues: { ":keyId": keyId },
-        }));
-      }
-      return false;
-    },
   };
 }
 

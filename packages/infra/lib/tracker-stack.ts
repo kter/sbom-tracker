@@ -2,13 +2,14 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CfnOutput, Duration, RemovalPolicy, Stack, TimeZone, type StackProps } from "aws-cdk-lib";
 import * as apigateway from "aws-cdk-lib/aws-apigatewayv2";
-import { HttpLambdaAuthorizer, HttpLambdaResponseType, HttpUserPoolAuthorizer } from "aws-cdk-lib/aws-apigatewayv2-authorizers";
+import { HttpUserPoolAuthorizer } from "aws-cdk-lib/aws-apigatewayv2-authorizers";
 import { HttpLambdaIntegration } from "aws-cdk-lib/aws-apigatewayv2-integrations";
 import * as acm from "aws-cdk-lib/aws-certificatemanager";
 import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
 import { S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
+import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import { SqsEventSource } from "aws-cdk-lib/aws-lambda-event-sources";
 import { NodejsFunction, OutputFormat } from "aws-cdk-lib/aws-lambda-nodejs";
@@ -65,6 +66,27 @@ export class TrackerStack extends Stack {
       autoDeleteObjects: true,
     });
 
+    const githubOidcProviderArn: unknown = this.node.tryGetContext("githubOidcProviderArn");
+    const githubSubjectPattern: unknown = this.node.tryGetContext("githubSubjectPattern");
+    let ciRoleArn: string | undefined;
+    if ([githubOidcProviderArn, githubSubjectPattern].some((value) => value !== undefined && value !== "")) {
+      if (typeof githubOidcProviderArn !== "string" || !githubOidcProviderArn.trim() ||
+          typeof githubSubjectPattern !== "string" || !githubSubjectPattern.trim()) {
+        throw new Error("GitHub CI role needs both CDK context values: githubOidcProviderArn, githubSubjectPattern.");
+      }
+      const provider = iam.OpenIdConnectProvider.fromOpenIdConnectProviderArn(this, "GitHubOidcProvider", githubOidcProviderArn.trim());
+      const role = new iam.Role(this, "CiRole", {
+        assumedBy: new iam.WebIdentityPrincipal(provider.openIdConnectProviderArn, {
+          StringEquals: { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
+          StringLike: { "token.actions.githubusercontent.com:sub": githubSubjectPattern.trim() },
+        }),
+        maxSessionDuration: Duration.hours(1),
+        description: "Allows GitHub Actions to upload SBOMs to S3.",
+      });
+      sbomBucket.grantPut(role, `${sbomPrefix}*`);
+      ciRoleArn = role.roleArn;
+    }
+
     const ingest = this.createQueue("Ingest", ingestTimeout);
     const analyze = this.createQueue("Analyze", analyzeTimeout);
     sbomBucket.addEventNotification(s3.EventType.OBJECT_CREATED, new SqsDestination(ingest.queue), {
@@ -82,12 +104,8 @@ export class TrackerStack extends Stack {
     const bucketEnv = { BUCKET_NAME: sbomBucket.bucketName };
     const queueEnv = { ANALYZE_QUEUE_URL: analyze.queue.queueUrl };
 
-    const apiHandler = this.createHandler("Api", Duration.seconds(10), 512, { ...tableEnv, ...bucketEnv });
+    const apiHandler = this.createHandler("Api", Duration.seconds(10), 512, tableEnv);
     table.grantReadWriteData(apiHandler);
-    sbomBucket.grantPut(apiHandler, `${sbomPrefix}*`);
-
-    const authorizerHandler = this.createHandler("Authorizer", Duration.seconds(5), 256, tableEnv);
-    table.grantReadData(authorizerHandler);
 
     const ingestHandler = this.createHandler("Ingest", ingestTimeout, 1024, {
       ...tableEnv,
@@ -202,16 +220,6 @@ export class TrackerStack extends Stack {
       apigateway.HttpMethod.DELETE,
     ];
     httpApi.addRoutes({
-      path: "/v1/{proxy+}",
-      methods: apiMethods,
-      integration: apiIntegration,
-      authorizer: new HttpLambdaAuthorizer("ApiKeyAuthorizer", authorizerHandler, {
-        responseTypes: [HttpLambdaResponseType.SIMPLE],
-        identitySource: ["$request.header.x-api-key"],
-        resultsCacheTtl: Duration.minutes(5),
-      }),
-    });
-    httpApi.addRoutes({
       path: "/ui/{proxy+}",
       methods: apiMethods,
       integration: apiIntegration,
@@ -259,7 +267,11 @@ export class TrackerStack extends Stack {
         destinationBucket: webBucket,
         sources: [
           Source.asset(webDist),
-          Source.jsonData("config.json", { apiUrl, region: this.region, userPoolId, userPoolClientId, cognitoDomain }),
+          Source.jsonData("config.json", {
+            apiUrl, region: this.region, userPoolId, userPoolClientId, cognitoDomain,
+            sbomBucket: sbomBucket.bucketName,
+            ...(ciRoleArn && { ciRoleArn }),
+          }),
         ],
         distribution,
         distributionPaths: ["/*"],
@@ -273,6 +285,7 @@ export class TrackerStack extends Stack {
       UserPoolClientId: userPoolClientId,
       CognitoDomain: cognitoDomain,
       SbomBucketName: sbomBucket.bucketName,
+      ...(ciRoleArn && { CiRoleArn: ciRoleArn }),
       NotifyTopicArn: notifyTopic.topicArn,
       IngestDLQUrl: ingest.dlq.queueUrl,
       AnalyzeDLQUrl: analyze.dlq.queueUrl,

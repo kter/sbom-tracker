@@ -8,6 +8,10 @@ const testContext = {
   "aws:cdk:bundling-stacks": [],
   cognitoDomainPrefix: "example-dev",
 };
+const githubContext = {
+  githubOidcProviderArn: "arn:aws:iam::031921999648:oidc-provider/token.actions.githubusercontent.com",
+  githubSubjectPattern: "repo:kter/*",
+};
 
 const ref = (id: string) => ({ Ref: id });
 const getAtt = (id: string, attribute: string) => ({ "Fn::GetAtt": [id, attribute] });
@@ -124,15 +128,15 @@ describe("TrackerStack", () => {
     });
   });
 
-  it("runs all five handlers on Node.js 22 arm64 with distinct, explicit 14-day log groups", () => {
+  it("runs four application handlers on Node.js 22 arm64 with distinct, explicit 14-day log groups", () => {
     const functions = template.findResources("AWS::Lambda::Function", { Properties: { Runtime: "nodejs22.x" } });
-    expect(Object.keys(functions)).toHaveLength(5);
+    expect(Object.keys(functions)).toHaveLength(4);
     const logGroups = template.findResources("AWS::Logs::LogGroup", {
       DeletionPolicy: "Delete",
       Properties: { RetentionInDays: 14 },
     });
     const logGroupRefs = [];
-    for (const [timeout, memorySize] of [[10, 512], [5, 256], [120, 1024], [300, 512], [300, 256]] as const) {
+    for (const [timeout, memorySize] of [[10, 512], [120, 1024], [300, 512], [300, 256]] as const) {
       const props = functions[functionId(timeout, memorySize)]?.Properties;
       expect(props).toMatchObject({
         Architectures: ["arm64"],
@@ -141,21 +145,13 @@ describe("TrackerStack", () => {
       });
       logGroupRefs.push(props.LoggingConfig.LogGroup.Ref);
     }
-    expect(new Set(logGroupRefs).size).toBe(5);
-    expect(Object.keys(logGroups)).toEqual(expect.arrayContaining(logGroupRefs));
+    expect(new Set(logGroupRefs).size).toBe(4);
+    expect(Object.keys(logGroups).sort()).toEqual(logGroupRefs.sort());
     template.resourceCountIs("Custom::LogRetention", 0);
   });
 
-  it("routes CI and UI requests to Api with the Lambda and Cognito authorizers respectively", () => {
-    const apiKeyAuthId = template.getResourceId("AWS::ApiGatewayV2::Authorizer", {
-      Properties: {
-        AuthorizerType: "REQUEST",
-        AuthorizerPayloadFormatVersion: "2.0",
-        EnableSimpleResponses: true,
-        IdentitySource: ["$request.header.x-api-key"],
-        AuthorizerResultTtlInSeconds: 300,
-      },
-    });
+  it("routes only UI requests to Api and uses the Cognito JWT authorizer for every route", () => {
+    template.resourceCountIs("AWS::ApiGatewayV2::Authorizer", 1);
     const userPoolClientId = template.getResourceId("AWS::Cognito::UserPoolClient");
     const jwtAuthId = template.getResourceId("AWS::ApiGatewayV2::Authorizer", {
       Properties: { AuthorizerType: "JWT", JwtConfiguration: { Audience: [ref(userPoolClientId)] } },
@@ -165,14 +161,8 @@ describe("TrackerStack", () => {
     });
     const target = { "Fn::Join": ["", ["integrations/", ref(integrationId)]] };
     const methods = ["GET", "POST", "PUT", "PATCH", "DELETE"];
-    template.resourceCountIs("AWS::ApiGatewayV2::Route", methods.length * 2);
+    template.resourceCountIs("AWS::ApiGatewayV2::Route", methods.length);
     for (const method of methods) {
-      template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
-        RouteKey: `${method} /v1/{proxy+}`,
-        AuthorizationType: "CUSTOM",
-        AuthorizerId: ref(apiKeyAuthId),
-        Target: target,
-      });
       template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
         RouteKey: `${method} /ui/{proxy+}`,
         AuthorizationType: "JWT",
@@ -180,15 +170,81 @@ describe("TrackerStack", () => {
         Target: target,
       });
     }
-    // OPTIONS must stay unrouted so API Gateway answers CORS preflight without an authorizer.
-    const routeKeys = Object.values(template.findResources("AWS::ApiGatewayV2::Route"))
-      .map((route) => (route as { Properties: { RouteKey: string } }).Properties.RouteKey);
-    expect(routeKeys.some((key) => key.startsWith("ANY ") || key.startsWith("OPTIONS "))).toBe(false);
     template.hasResourceProperties("AWS::ApiGatewayV2::Stage", {
       StageName: "$default",
       AutoDeploy: true,
       DefaultRouteSettings: { ThrottlingRateLimit: 20, ThrottlingBurstLimit: 40 },
     });
+  });
+
+  it("gives Api no S3 permissions and passes only the table name and Node options", () => {
+    const api = template.findResources("AWS::Lambda::Function")[functionId(10, 512)];
+    if (!api) throw new Error("Expected the Api function");
+    expect(api.Properties.Environment.Variables).toEqual({
+      NODE_OPTIONS: "--enable-source-maps",
+      TABLE_NAME: ref(template.getResourceId("AWS::DynamoDB::Table")),
+    });
+    const [roleId] = api.Properties.Role["Fn::GetAtt"];
+    const policies = template.findResources("AWS::IAM::Policy", {
+      Properties: { Roles: Match.arrayWith([ref(roleId)]) },
+    });
+    const actions = Object.values(policies).flatMap(({ Properties }) =>
+      Properties.PolicyDocument.Statement.flatMap(({ Action }: { Action: string | string[] }) => Action));
+    expect(actions).toContain("dynamodb:PutItem");
+    expect(actions).not.toContainEqual(expect.stringMatching(/^s3:/));
+  });
+
+  it("lets the configured GitHub repositories assume an upload-only role through the existing OIDC provider", () => {
+    const app = new App({ context: { ...testContext, ...githubContext } });
+    const withCi = Template.fromStack(new TrackerStack(app, "WithCi"));
+    const roleId = withCi.getResourceId("AWS::IAM::Role", {
+      Properties: {
+        MaxSessionDuration: 3600,
+        Description: Match.stringLikeRegexp("upload SBOMs"),
+        ManagedPolicyArns: Match.absent(),
+        Policies: Match.absent(),
+        AssumeRolePolicyDocument: { Statement: [{
+          Effect: "Allow",
+          Action: "sts:AssumeRoleWithWebIdentity",
+          Principal: { Federated: githubContext.githubOidcProviderArn },
+          Condition: {
+            StringEquals: { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
+            StringLike: { "token.actions.githubusercontent.com:sub": githubContext.githubSubjectPattern },
+          },
+        }] },
+      },
+    });
+    withCi.resourceCountIs("AWS::IAM::OIDCProvider", 0);
+    withCi.hasOutput("CiRoleArn", { Value: getAtt(roleId, "Arn") });
+    const bucketArn = getAtt(withCi.getResourceId("AWS::S3::Bucket", {
+      Properties: { LifecycleConfiguration: { Rules: [Match.objectLike({ Prefix: "sboms/" })] } },
+    }), "Arn");
+    const policies = withCi.findResources("AWS::IAM::Policy", {
+      Properties: { Roles: Match.arrayWith([ref(roleId)]) },
+    });
+    expect(Object.values(policies).map(({ Properties }) => Properties.PolicyDocument.Statement)).toEqual([[{
+      Action: [
+        "s3:PutObject", "s3:PutObjectLegalHold", "s3:PutObjectRetention",
+        "s3:PutObjectTagging", "s3:PutObjectVersionTagging", "s3:Abort*",
+      ],
+      Effect: "Allow",
+      Resource: { "Fn::Join": ["", [bucketArn, "/sboms/*"]] },
+    }]]);
+  });
+
+  it("omits the CI role and output when neither GitHub context value is set", () => {
+    template.resourcePropertiesCountIs("AWS::IAM::Role", {
+      AssumeRolePolicyDocument: {
+        Statement: Match.arrayWith([Match.objectLike({ Action: "sts:AssumeRoleWithWebIdentity" })]),
+      },
+    }, 0);
+    expect(template.findOutputs("CiRoleArn")).toEqual({});
+  });
+
+  it.each(Object.entries(githubContext))("rejects GitHub CI context with only %s set", (key, value) => {
+    const app = new App({ context: { ...testContext, [key]: value } });
+    expect(() => new TrackerStack(app, "PartialCi"))
+      .toThrow("GitHub CI role needs both CDK context values: githubOidcProviderArn, githubSubjectPattern.");
   });
 
   it("schedules Rescan for 18:00 UTC every day", () => {

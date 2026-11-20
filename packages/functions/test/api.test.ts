@@ -1,19 +1,16 @@
-import { createHash } from "node:crypto";
 import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRouter, json, jsonBody } from "../src/http/router.js";
-import { auth, finding, http, memory, project, timestamp } from "./fakes.js";
+import { finding, http, memory, project, timestamp } from "./fakes.js";
 
-const aws = vi.hoisted(() => ({ repository: vi.fn(), presigner: vi.fn() }));
+const aws = vi.hoisted(() => ({ repository: vi.fn() }));
 vi.mock("../src/adapters/dynamo-repository.js", () => ({ createDynamoRepository: aws.repository }));
-vi.mock("../src/adapters/aws.js", () => ({ createUploadPresigner: () => aws.presigner }));
 
 beforeEach(() => {
   vi.resetModules();
   vi.resetAllMocks();
   vi.stubEnv("TABLE_NAME", "Tracker");
-  vi.stubEnv("BUCKET_NAME", "sboms");
-  vi.stubEnv("UPLOAD_URL_TTL_SECONDS", undefined);
+  vi.stubEnv("BUCKET_NAME", undefined);
   vi.stubEnv("ANALYZE_QUEUE_URL", undefined);
   vi.stubEnv("NOTIFY_TOPIC_ARN", undefined);
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -80,20 +77,10 @@ describe("API handler", () => {
     expect(console.error).toHaveBeenCalledWith("API request failed", error);
   });
 
-  it("paginates lists, signs uploads and returns a 404 for missing projects", async () => {
+  it("paginates projects, rejects invalid pagination and lists project components", async () => {
     const { db, handler } = await api();
     db.projects.set("p1", project());
     db.projects.set("p2", project("p2"));
-    aws.presigner.mockResolvedValue("https://upload.example.test");
-    const upload = await handler(http("POST", "/v1/projects/p1/bom-uploads"));
-    expect(upload.statusCode).toBe(200);
-    const { uploadId, url, expiresIn } = JSON.parse(upload.body!);
-    expect(uploadId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(url).toBe("https://upload.example.test");
-    expect(expiresIn).toBe(900);
-    expect(aws.presigner).toHaveBeenCalledExactlyOnceWith(`sboms/p1/${uploadId}.json`, 900);
-    expect(await handler(http("POST", "/v1/projects/missing/bom-uploads"))).toMatchObject({ statusCode: 404 });
-
     const first = await handler(http("GET", "/ui/projects", { queryStringParameters: { limit: "1" } }));
     const second = await handler(http("GET", "/ui/projects", { queryStringParameters: { nextToken: "1" } }));
     expect(JSON.parse(first.body!)).toEqual({ items: [project()], nextToken: "1" });
@@ -109,7 +96,7 @@ describe("API handler", () => {
     expect(JSON.parse(components.body!).items).toHaveLength(1);
   });
 
-  it("filters UI and CI findings, removes manual transitions and exposes scores on vulnerability detail", async () => {
+  it("filters project findings, blocks manual transitions and exposes scores on vulnerability detail", async () => {
     const { db, handler } = await api();
     const purl = "pkg:npm/%40scope/library@1";
     const value = finding({ purl, pendingNotification: "internal", cvssScore: 7.8 });
@@ -120,10 +107,9 @@ describe("API handler", () => {
     db.vulnerabilities.set("OSV-1", {
       id: "OSV-1", modified: timestamp, severity: "HIGH", cvssVectors: [], cvssScore: 7.8, aliases: [], references: [], fetchedAt: timestamp,
     });
-    const ciPath = "/v1/projects/p1/findings";
     const uiPath = "/ui/projects/p1/findings";
     const findingId = findingIdFor(purl, "OSV-1");
-    const { items } = JSON.parse((await handler(http("GET", ciPath))).body!);
+    const { items } = JSON.parse((await handler(http("GET", uiPath))).body!);
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ purl, findingId, state: "open", analysis: DEFAULT_ANALYSIS, cvssScore: 7.8 });
     expect(items[0]).not.toHaveProperty("pendingNotification");
@@ -131,11 +117,9 @@ describe("API handler", () => {
     expect(JSON.parse(all.body!).items).toHaveLength(2);
     const suppressed = await handler(http("GET", uiPath, { queryStringParameters: { suppressed: "true" } }));
     expect(JSON.parse(suppressed.body!).items).toMatchObject([{ vulnId: "OSV-3", state: "open", analysis: { suppressed: true } }]);
-    const inclusive = await handler(http("GET", ciPath, { queryStringParameters: { state: "all", includeSuppressed: "true" } }));
+    const inclusive = await handler(http("GET", uiPath, { queryStringParameters: { state: "all", suppressed: "all" } }));
     expect(JSON.parse(inclusive.body!).items).toHaveLength(3);
-    for (const path of [uiPath, ciPath]) {
-      expect(await handler(http("GET", path, { queryStringParameters: { state: "suppressed" } }))).toMatchObject({ statusCode: 400 });
-    }
+    expect(await handler(http("GET", uiPath, { queryStringParameters: { state: "suppressed" } }))).toMatchObject({ statusCode: 400 });
     expect(await handler(http("GET", uiPath, { queryStringParameters: { suppressed: "invalid" } }))).toMatchObject({ statusCode: 400 });
     expect(await handler(http("PATCH", `${uiPath}/${findingId}`, body({ state: "open" })))).toMatchObject({ statusCode: 404 });
     const stillResolved = await handler(http("GET", uiPath, { queryStringParameters: { state: "resolved" } }));
@@ -158,7 +142,6 @@ describe("API handler", () => {
     const missing = `${base}/${findingIdFor(value.purl, "missing")}/analysis`;
     expect(await handler(http("GET", missing))).toMatchObject({ statusCode: 404 });
     expect(await handler(http("PUT", missing, body({})))).toMatchObject({ statusCode: 404 });
-    expect(await handler(http("PUT", path.replace("/ui/", "/v1/"), body({})))).toMatchObject({ statusCode: 404 });
 
     for (const update of [
       { analysisState: "open" }, { analysisJustification: null }, { analysisResponse: "NO" }, { suppressed: "true" },
@@ -219,28 +202,5 @@ describe("API handler", () => {
     for (const query of invalidQueries) {
       expect(await get("/ui/findings", query)).toMatchObject({ statusCode: 400 });
     }
-  });
-
-  it("returns raw keys only on creation and supports authorization and revocation", async () => {
-    const { db, handler } = await api();
-    vi.stubEnv("BUCKET_NAME", undefined);
-    const { handler: authorize } = await import("../src/handlers/authorizer.js");
-    const created = await handler(http("POST", "/ui/api-keys", body({ name: "CI" })));
-    const { keyId, key, name } = JSON.parse(created.body!);
-    expect(created.statusCode).toBe(201);
-    expect(key).toMatch(/^sbt_[\w-]{43}$/);
-    const digest = createHash("sha256").update(key).digest("hex");
-    expect(db.apiKeys.get(digest)).toMatchObject({ keyId, name, prefix: key.slice(0, 8) });
-    const listed = await handler(http("GET", "/ui/api-keys"));
-    expect(JSON.parse(listed.body!).items[0]).toEqual(db.apiKeys.get(digest));
-    expect(listed.body).not.toContain(key);
-    expect(listed.body).not.toContain(digest);
-    expect(await authorize(auth({ "X-API-KEY": key }))).toEqual({ isAuthorized: true, context: { keyId } });
-    expect(await authorize(auth({ "x-api-key": "invalid" }))).toEqual({ isAuthorized: false });
-    expect(await authorize(auth({}))).toEqual({ isAuthorized: false });
-    const path = `/ui/api-keys/${keyId}`;
-    expect(await handler(http("DELETE", path))).toEqual({ statusCode: 204 });
-    expect(await authorize(auth({ "x-api-key": key }))).toEqual({ isAuthorized: false });
-    expect(await handler(http("DELETE", path))).toMatchObject({ statusCode: 404 });
   });
 });

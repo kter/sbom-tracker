@@ -54,13 +54,6 @@ export interface Vulnerability {
   fetchedAt: string;
 }
 
-export interface ApiKey {
-  keyId: string;
-  name: string;
-  createdAt: string;
-  prefix: string;
-}
-
 export interface PageOptions {
   limit?: number;
   nextToken?: string;
@@ -109,11 +102,6 @@ export interface TrackerRepository {
   getVulnerability(id: string): Promise<Vulnerability | undefined>;
   cacheVulnerability(vulnerability: Vulnerability): Promise<void>;
   listVulnerabilities(page: PageOptions): Promise<Page<Vulnerability>>;
-
-  getApiKey(hash: string): Promise<ApiKey | undefined>;
-  createApiKey(hash: string, key: ApiKey): Promise<void>;
-  listApiKeys(page: PageOptions): Promise<Page<ApiKey>>;
-  deleteApiKey(keyId: string): Promise<boolean>;
 }
 
 export async function* allItems<T>(fetchPage: (options: PageOptions) => Promise<Page<T>>) {

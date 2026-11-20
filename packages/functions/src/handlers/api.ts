@@ -1,9 +1,8 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { APIGatewayProxyEventV2, APIGatewayProxyEventV2WithJWTAuthorizer } from "aws-lambda";
 import { isAnalysisJustification, isAnalysisResponse, isAnalysisState, isSeverityLevel, normalizePurl } from "@sbom-tracker/core";
-import { createUploadPresigner } from "../adapters/aws.js";
 import { createDynamoRepository } from "../adapters/dynamo-repository.js";
-import { requiredEnv, uploadUrlTtlSeconds } from "../config.js";
+import { requiredEnv } from "../config.js";
 import { BadRequest } from "../errors.js";
 import { createRouter, json, jsonBody } from "../http/router.js";
 import { createAnalysisService } from "../services/analysis.js";
@@ -16,11 +15,8 @@ const analysis = createAnalysisService(repository);
 const portfolio = createPortfolioService(repository);
 const projects = createProjectsService({
   repository,
-  presignUpload: createUploadPresigner(requiredEnv("BUCKET_NAME")),
-  uploadUrlTtl: uploadUrlTtlSeconds(),
   now: () => new Date(),
   id: randomUUID,
-  keyBytes: () => randomBytes(32),
 });
 
 function pagination({ queryStringParameters }: APIGatewayProxyEventV2) {
@@ -107,14 +103,6 @@ function auditCommenter(event: APIGatewayProxyEventV2): string {
 }
 
 export const handler = createRouter([
-  ["POST", "/v1/projects/:projectId/bom-uploads", async (_event, { projectId }) =>
-    json(200, await projects.createUpload(resourceId(projectId)))],
-  ["GET", "/v1/projects/:projectId/findings", async (event, { projectId }) => {
-    const { state, includeSuppressed } = event.queryStringParameters ?? {};
-    return json(200, await projects.listFindings(
-      resourceId(projectId), findingState(state), pagination(event), includeSuppressed === "true" ? "all" : "false",
-    ));
-  }],
   ["GET", "/ui/projects", async (event) => json(200, await projects.listProjects(pagination(event)))],
   ["POST", "/ui/projects", async (event) => {
     const body = jsonBody(event);
@@ -162,14 +150,4 @@ export const handler = createRouter([
   }],
   ["GET", "/ui/vulns/:vulnId", async (_event, { vulnId }) =>
     json(200, await projects.getVulnerability(resourceId(vulnId)))],
-  ["POST", "/ui/api-keys", async (event) => {
-    const name = nameFrom(jsonBody(event));
-    if (Buffer.byteLength(name) > 400_000) throw new BadRequest("name is too long");
-    return json(201, await projects.createApiKey(name));
-  }],
-  ["GET", "/ui/api-keys", async (event) => json(200, await projects.listApiKeys(pagination(event)))],
-  ["DELETE", "/ui/api-keys/:keyId", async (_event, { keyId }) => {
-    await projects.deleteApiKey(resourceId(keyId));
-    return { statusCode: 204 };
-  }],
 ]);
