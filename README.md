@@ -50,6 +50,6 @@ GitHub Actions が OIDC で IAM ロールを引き受け、SBOM を S3 に直接
 1. UI でプロジェクトを作る
 2. プロジェクト画面の「CI upload」に出るワークフローを、対象リポジトリの `.github/workflows/` に置く。ロール ARN、バケット名、プロジェクト ID は埋め込まれた状態で表示される
 
-置いた SBOM は S3 のイベント通知から自動で取り込まれ、数秒から数十秒で UI に結果が出る。このリポジトリ自身も [.github/workflows/sbom.yml](.github/workflows/sbom.yml) で SBOM を送っている。こちらは値を直接書かず、リポジトリの Variables（`SBOM_CI_ROLE_ARN`、`SBOM_BUCKET`、`SBOM_PROJECT_ID`）から読む。
+置いた SBOM は S3 のイベント通知から自動で取り込まれ、数秒から数十秒で UI に結果が出る。syft は既定で開発用の依存（`devDependencies`）を SBOM に入れない。監視するのは出荷するものだけと決めているので、この既定のまま使う。開発用の依存の脆弱性は Dependabot で見る。このリポジトリ自身も [.github/workflows/sbom.yml](.github/workflows/sbom.yml) で SBOM を送っている。こちらは値を直接書かず、リポジトリの Variables（`SBOM_CI_ROLE_ARN`、`SBOM_BUCKET`、`SBOM_PROJECT_ID`）から読む。
 
 ロールはどのプロジェクト ID にも SBOM を置けるので、`kter` のリポジトリ同士なら他のプロジェクトにも書き込める。少人数で使う前提の割り切りだ。
