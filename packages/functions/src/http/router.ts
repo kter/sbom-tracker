@@ -1,12 +1,10 @@
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from "aws-lambda";
+import { BadRequest, Conflict, NotFound } from "../errors.js";
 import { InvalidPageToken } from "../repository.js";
-import { Conflict, NotFound } from "../services/projects.js";
 
 type Response = APIGatewayProxyStructuredResultV2;
 type RouteHandler = (event: APIGatewayProxyEventV2, params: Record<string, string>) => Promise<Response>;
 type Route = [method: string, pattern: string, handle: RouteHandler];
-
-export class BadRequest extends Error {}
 
 export function json(statusCode: number, value: unknown): Response {
   return { statusCode, headers: { "content-type": "application/json" }, body: JSON.stringify(value) };

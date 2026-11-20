@@ -1,5 +1,5 @@
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
-import { deriveSeverity, diffFindings, hasVersion, normalizePurl } from "@sbom-tracker/core";
+import { DEFAULT_ANALYSIS, deriveSeverity, diffFindings, hasVersion, normalizePurl } from "@sbom-tracker/core";
 import type { OsvClient } from "@sbom-tracker/core";
 import type { Finding, TrackerRepository, Vulnerability } from "../repository.js";
 import { processBatch } from "./queue.js";
@@ -50,10 +50,10 @@ export async function analyze(
     let vulnerability = vulnerabilities.get(vulnId) ?? await repository.getVulnerability(vulnId);
     if (!vulnerability) {
       const details = await osv.getVulnerability(vulnId);
-      const { level, cvssVectors } = deriveSeverity(details);
+      const { level, cvssVectors, cvssScore } = deriveSeverity(details);
       vulnerability = {
-        id: vulnId, modified: details.modified, summary: details.summary, aliases: details.aliases ?? [],
-        severity: level, cvssVectors, references: details.references ?? [], fetchedAt: timestamp,
+        id: vulnId, modified: details.modified, published: details.published, summary: details.summary, aliases: details.aliases ?? [],
+        severity: level, cvssVectors, cvssScore, references: details.references ?? [], fetchedAt: timestamp,
       };
       await repository.cacheVulnerability(vulnerability);
     }
@@ -63,9 +63,13 @@ export async function analyze(
 
   const failures = await processBatch(event, async ({ body, messageId }) => {
     function rememberNotification(finding: Finding) {
+      const key = JSON.stringify([finding.projectId, finding.purl, finding.vulnId]);
+      if (finding.analysis.suppressed) {
+        pending.delete(key);
+        return;
+      }
       const token = finding.pendingNotification;
       if (!token) return;
-      const key = JSON.stringify([finding.projectId, finding.purl, finding.vulnId]);
       const messageIds = pending.get(key)?.messageIds ?? new Set<string>();
       messageIds.add(messageId);
       pending.set(key, { token, finding, messageIds });
@@ -80,7 +84,7 @@ export async function analyze(
       const current = [];
       for (const vulnId of new Set(currentByPurl.get(purl))) {
         const vulnerability = await getVulnerability(vulnId, timestamp);
-        current.push({ purl, vulnId, severity: vulnerability.severity, summary: vulnerability.summary });
+        current.push({ purl, vulnId, severity: vulnerability.severity, cvssScore: vulnerability.cvssScore, summary: vulnerability.summary });
       }
       const detailsById = new Map(current.map((item) => [item.vulnId, item]));
 
@@ -93,15 +97,28 @@ export async function analyze(
         for (const { vulnId } of added) {
           const prior = previousById.get(vulnId);
           const details = detailsById.get(vulnId)!;
+          const analysis = prior?.analysis ?? DEFAULT_ANALYSIS;
           const finding: Finding = {
             ...details, projectId, state: "open", firstSeenAt: prior?.firstSeenAt ?? timestamp,
-            updatedAt: timestamp, pendingNotification: id(),
+            updatedAt: timestamp, analysis, pendingNotification: analysis.suppressed ? undefined : id(),
           };
-          if (await repository.openFinding(finding, prior)) rememberNotification(finding);
+          if (await repository.openFinding(finding, prior)) {
+            rememberNotification(finding);
+          } else if (prior) {
+            const latest = await repository.getFinding(projectId, finding);
+            if (latest?.analysis.suppressed) rememberNotification(latest);
+            if (latest?.state === "resolved" && latest.analysis.suppressed !== analysis.suppressed) {
+              throw new Error("Finding suppression changed during reopen");
+            }
+          }
         }
         for (const { vulnId } of resolved) {
           const finding = previousById.get(vulnId)!;
-          if (finding.state === "open") await repository.setFindingState(finding, "resolved", timestamp);
+          if (!await repository.setFindingState(finding, "resolved", timestamp)) {
+            const latest = await repository.getFinding(projectId, finding);
+            if (latest?.analysis.suppressed) rememberNotification(latest);
+            if (latest?.state === "open") throw new Error("Finding changed during analysis");
+          }
         }
       }
       await repository.markPackageChecked(purl, timestamp);

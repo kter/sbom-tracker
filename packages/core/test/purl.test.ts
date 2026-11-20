@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hasVersion, normalizePurl } from "../src/index.js";
+import { hasVersion, normalizePurl, purlParts } from "../src/index.js";
 
 describe("normalizePurl", () => {
   it("canonicalizes package names and removes qualifiers and subpaths", () => {
@@ -18,5 +18,15 @@ describe("hasVersion", () => {
     expect(hasVersion("pkg:npm/%40scope/foo@1.0.0")).toBe(true);
     expect(hasVersion("pkg:npm/@scope/foo?version=1.0.0")).toBe(false);
     expect(hasVersion("invalid@1.0.0")).toBe(false);
+  });
+});
+
+describe("purlParts", () => {
+  it("returns decoded parts and omits absent namespace and version", () => {
+    expect(purlParts("pkg:npm/%40scope/library@1.0?arch=x86#src")).toEqual({
+      type: "npm", namespace: "@scope", name: "library", version: "1.0",
+    });
+    expect(purlParts("pkg:pypi/foo")).toEqual({ type: "pypi", name: "foo" });
+    expect(purlParts("pkg:npm/%xx")).toBeNull();
   });
 });

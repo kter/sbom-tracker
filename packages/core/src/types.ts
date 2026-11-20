@@ -15,6 +15,7 @@ export interface ParsedBom {
 export interface OsvVulnerability {
   id: string;
   modified: string;
+  published?: string;
   summary?: string;
   details?: string;
   aliases?: string[];

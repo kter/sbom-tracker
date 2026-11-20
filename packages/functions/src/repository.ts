@@ -1,4 +1,4 @@
-import type { BomComponent, FindingKey, OsvVulnerability, SeverityLevel } from "@sbom-tracker/core";
+import type { Analysis, BomComponent, FindingKey, OsvVulnerability, SeverityLevel } from "@sbom-tracker/core";
 
 export interface Project {
   id: string;
@@ -14,16 +14,26 @@ export interface ProjectComponent extends Omit<BomComponent, "bomRef"> {
   key: string;
 }
 
-export type FindingState = "open" | "resolved" | "suppressed";
+export type FindingState = "open" | "resolved";
+export type SuppressionFilter = "false" | "true" | "all";
 
 export interface Finding extends FindingKey {
   projectId: string;
   state: FindingState;
   severity: SeverityLevel;
+  cvssScore?: number;
   summary?: string;
   firstSeenAt: string;
   updatedAt: string;
+  analysis: Analysis;
+  analysisRevision?: string;
   pendingNotification?: string;
+}
+
+export interface AuditEntry {
+  timestamp: string;
+  commenter: string;
+  comment: string;
 }
 
 export interface TrackedPackage {
@@ -34,10 +44,12 @@ export interface TrackedPackage {
 export interface Vulnerability {
   id: string;
   modified: string;
+  published?: string;
   summary?: string;
   aliases: string[];
   severity: SeverityLevel;
   cvssVectors: string[];
+  cvssScore?: number;
   references: NonNullable<OsvVulnerability["references"]>;
   fetchedAt: string;
 }
@@ -78,19 +90,25 @@ export interface TrackerRepository {
   projectsForPurl(purl: string): Promise<string[]>;
 
   getFinding(projectId: string, key: FindingKey): Promise<Finding | undefined>;
-  listFindings(projectId: string, state: FindingState | "all", page: PageOptions): Promise<Page<Finding>>;
+  listFindings(projectId: string, state: FindingState | "all", page: PageOptions, suppressed?: SuppressionFilter): Promise<Page<Finding>>;
   findingsForPurl(projectId: string, purl: string): Promise<Finding[]>;
   projectsForVulnerability(id: string): Promise<string[]>;
   openFinding(finding: Finding, previous: Finding | undefined): Promise<boolean>;
   setFindingState(finding: Finding, state: FindingState, updatedAt: string): Promise<boolean>;
   clearFindingNotification(finding: Finding, pendingNotification: string): Promise<void>;
+  listAuditTrail(projectId: string, key: FindingKey): Promise<AuditEntry[]>;
+  writeAnalysis(finding: Finding, analysis: Analysis, audit: {
+    timestamp: string; commenter: string; comments: string[];
+  }): Promise<boolean>;
 
+  getPackage(purl: string): Promise<TrackedPackage | undefined>;
   ensurePackage(purl: string): Promise<void>;
   markPackageChecked(purl: string, checkedAt: string): Promise<void>;
-  listPackages(before: string, page: PageOptions): Promise<Page<TrackedPackage>>;
+  listPackages(before: string | undefined, page: PageOptions): Promise<Page<TrackedPackage>>;
 
   getVulnerability(id: string): Promise<Vulnerability | undefined>;
   cacheVulnerability(vulnerability: Vulnerability): Promise<void>;
+  listVulnerabilities(page: PageOptions): Promise<Page<Vulnerability>>;
 
   getApiKey(hash: string): Promise<ApiKey | undefined>;
   createApiKey(hash: string, key: ApiKey): Promise<void>;

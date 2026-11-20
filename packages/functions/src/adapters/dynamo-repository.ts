@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
@@ -9,11 +9,13 @@ import type {
   BatchWriteCommandInput, BatchWriteCommandOutput, GetCommandOutput, QueryCommandInput,
   QueryCommandOutput, TransactWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
+import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import type { FindingKey } from "@sbom-tracker/core";
+import { BadRequest } from "../errors.js";
 import { allItems, InvalidPageToken } from "../repository.js";
 import type {
-  ApiKey, Finding, FindingState, Page, PageOptions, Project, ProjectComponent,
-  TrackedPackage, TrackerRepository, Vulnerability,
+  ApiKey, AuditEntry, Finding, FindingState, Page, PageOptions, Project, ProjectComponent,
+  SuppressionFilter, TrackedPackage, TrackerRepository, Vulnerability,
 } from "../repository.js";
 
 type Command = BatchWriteCommand | DeleteCommand | GetCommand | PutCommand |
@@ -37,6 +39,7 @@ const findingPrefix = (purl: string) => `FINDING#${purl}#`;
 const findingKey = (projectId: string, { purl, vulnId }: FindingKey) => ({
   PK: projectPk(projectId), SK: findingPrefix(purl) + vulnId,
 });
+const auditPrefix = ({ purl, vulnId }: FindingKey) => `AUDIT#${purl}#${vulnId}#`;
 
 function record<T>({ PK, SK, GSI1PK, GSI1SK, ...attributes }: Item): T {
   return attributes as T;
@@ -46,8 +49,22 @@ function projectRecord({ ingestLeaseToken, ingestLeaseUntil, ...item }: Item): P
   return record<Project>(item);
 }
 
-function findingRecord(item: Item): Finding {
-  return { ...record<Omit<Finding, "projectId">>(item), projectId: String(item.PK).slice("PROJECT#".length) };
+function findingRecord({ analysisState, analysisJustification, analysisResponse, analysisDetails, suppressed, ...item }: Item): Finding {
+  return {
+    ...record<Omit<Finding, "projectId" | "analysis">>(item),
+    projectId: String(item.PK).slice("PROJECT#".length),
+    analysis: {
+      state: analysisState ?? DEFAULT_ANALYSIS.state,
+      justification: analysisJustification ?? DEFAULT_ANALYSIS.justification,
+      response: analysisResponse ?? DEFAULT_ANALYSIS.response,
+      ...(analysisDetails === undefined ? {} : { details: analysisDetails }),
+      suppressed: suppressed ?? DEFAULT_ANALYSIS.suppressed,
+    },
+  };
+}
+
+function suppressionCondition(suppressed: boolean) {
+  return suppressed ? "suppressed = :suppressed" : "(attribute_not_exists(suppressed) OR suppressed = :suppressed)";
 }
 
 interface Query {
@@ -56,6 +73,8 @@ interface Query {
   prefix?: string;
   before?: string;
   state?: FindingState;
+  suppressed?: SuppressionFilter;
+  newestFirst?: boolean;
 }
 
 function decodeToken(token: string, { partition, index, prefix, before }: Query): Item {
@@ -97,12 +116,13 @@ export function createDynamoRepository(
   }
 
   async function queryPage(query: Query, { limit = 50, nextToken }: PageOptions): Promise<Page<Item>> {
-    const { partition, index, prefix, before, state } = query;
+    const { partition, index, prefix, before, state, suppressed, newestFirst } = query;
     const partitionKey = index ? "GSI1PK" : "PK";
     const input: QueryCommandInput = {
       TableName: tableName,
       IndexName: index ? "GSI1" : undefined,
       ConsistentRead: index ? undefined : true,
+      ScanIndexForward: newestFirst ? false : undefined,
       KeyConditionExpression: `${partitionKey} = :partition`,
       ExpressionAttributeValues: { ":partition": partition },
     };
@@ -115,11 +135,17 @@ export function createDynamoRepository(
       input.KeyConditionExpression += " AND GSI1SK < :before";
       values[":before"] = before;
     }
+    const filters: string[] = [];
     if (state !== undefined) {
-      input.FilterExpression = "#state = :state";
+      filters.push("#state = :state");
       input.ExpressionAttributeNames = { "#state": "state" };
       values[":state"] = state;
     }
+    if (suppressed !== undefined && suppressed !== "all") {
+      filters.push(suppressionCondition(suppressed === "true"));
+      values[":suppressed"] = suppressed === "true";
+    }
+    if (filters.length) input.FilterExpression = filters.join(" AND ");
 
     let startKey = nextToken === undefined ? undefined : decodeToken(nextToken, query);
     const items: Item[] = [];
@@ -130,7 +156,7 @@ export function createDynamoRepository(
       items.push(...(result.Items ?? []));
       const key = result.LastEvaluatedKey;
       startKey = key && Object.keys(key).length ? key : undefined;
-    } while (startKey && state !== undefined && items.length < limit);
+    } while (startKey && filters.length && items.length < limit);
 
     return startKey
       ? { items, nextToken: Buffer.from(JSON.stringify(startKey)).toString("base64url") }
@@ -142,7 +168,9 @@ export function createDynamoRepository(
     return { ...page, items: page.items.map(map) };
   }
 
-  async function writeIf(command: DeleteCommand | PutCommand | TransactWriteCommand | UpdateCommand) {
+  async function writeIf(
+    command: DeleteCommand | PutCommand | TransactWriteCommand | UpdateCommand, retryTransactionConflicts = true,
+  ) {
     for (let retry = 0; ; retry++) {
       try {
         await send(command);
@@ -150,7 +178,8 @@ export function createDynamoRepository(
       } catch (error) {
         if (error instanceof Error && error.name === "ConditionalCheckFailedException") return false;
         const codes = cancellationCodes(error);
-        if (codes.length && codes.every((code) => code === "ConditionalCheckFailed")) return false;
+        if (codes.length && codes.every((code) =>
+          code === "ConditionalCheckFailed" || (!retryTransactionConflicts && code === "TransactionConflict"))) return false;
         if (retry === 3 || !codes.length || !codes.every((code) => code === "TransactionConflict")) throw error;
         await sleep(25 * 2 ** retry);
       }
@@ -254,8 +283,8 @@ export function createDynamoRepository(
       const item = await get(findingKey(projectId, key));
       return item && findingRecord(item);
     },
-    listFindings: (id, state, page) => mappedPage(
-      { partition: projectPk(id), prefix: "FINDING#", state: state === "all" ? undefined : state },
+    listFindings: (id, state, page, suppressed) => mappedPage(
+      { partition: projectPk(id), prefix: "FINDING#", state: state === "all" ? undefined : state, suppressed },
       page, findingRecord,
     ),
     async findingsForPurl(id, purl) {
@@ -268,38 +297,68 @@ export function createDynamoRepository(
       const ids = new Set<string>();
       const query = { partition: vulnPk(id), index: true };
       for await (const item of allItems((page) => queryPage(query, page))) {
-        if (item.state !== "resolved") ids.add(String(item.PK).slice("PROJECT#".length));
+        if (item.state === "open") ids.add(String(item.PK).slice("PROJECT#".length));
       }
       return [...ids];
     },
-    openFinding({ projectId, ...finding }, previous) {
-      return writeIf(new TransactWriteCommand({ TransactItems: [
+    openFinding({ projectId, analysis, analysisRevision, ...finding }, previous) {
+      const key = findingKey(projectId, finding);
+      const actions: Transaction = [
         // The eventually consistent PURL index can still return a deleted component.
         { ConditionCheck: {
           TableName: tableName, Key: componentKey(projectId, finding.purl),
           ConditionExpression: "attribute_exists(PK)",
         } },
-        { Put: {
+      ];
+      const suppressed = previous?.analysis.suppressed ?? analysis.suppressed;
+      if (previous) {
+        const set = ["#state = :open", "updatedAt = :at", "severity = :severity"];
+        const remove: string[] = [];
+        const values: Item = {
+          ":open": "open", ":resolved": "resolved", ":suppressed": suppressed, ":at": finding.updatedAt,
+          ":severity": finding.severity,
+        };
+        for (const field of ["summary", "cvssScore", "pendingNotification"] as const) {
+          if (finding[field] === undefined) {
+            remove.push(field);
+          } else {
+            set.push(`${field} = :${field}`);
+            values[`:${field}`] = finding[field];
+          }
+        }
+        actions.push({ Update: {
+          TableName: tableName, Key: key,
+          ConditionExpression: `#state = :resolved AND ${suppressionCondition(suppressed)}`,
+          UpdateExpression: `SET ${set.join(", ")}${remove.length ? ` REMOVE ${remove.join(", ")}` : ""}`,
+          ExpressionAttributeNames: { "#state": "state" },
+          ExpressionAttributeValues: values,
+        } });
+      } else {
+        actions.push({ Put: {
           TableName: tableName,
-          Item: { ...finding, ...findingKey(projectId, finding), GSI1PK: vulnPk(finding.vulnId), GSI1SK: projectPk(projectId) },
-          ConditionExpression: previous ? "#state = :resolved" : "attribute_not_exists(PK)",
-          ExpressionAttributeNames: previous ? { "#state": "state" } : undefined,
-          ExpressionAttributeValues: previous ? { ":resolved": "resolved" } : undefined,
-        } },
-        findingCountUpdate(projectId, 1),
-      ] }));
+          Item: {
+            ...finding, ...key, GSI1PK: vulnPk(finding.vulnId), GSI1SK: projectPk(projectId),
+            analysisState: analysis.state, analysisJustification: analysis.justification, analysisResponse: analysis.response,
+            analysisDetails: analysis.details, suppressed,
+          },
+          ConditionExpression: "attribute_not_exists(PK)",
+        } });
+      }
+      if (!suppressed) actions.push(findingCountUpdate(projectId, 1));
+      return writeIf(new TransactWriteCommand({ TransactItems: actions }));
     },
     setFindingState(finding, state, updatedAt) {
       if (state === finding.state) return Promise.resolve(true);
+      const { suppressed } = finding.analysis;
       const update = {
         TableName: tableName, Key: findingKey(finding.projectId, finding),
-        ConditionExpression: "#state = :previous",
+        ConditionExpression: `#state = :previous AND ${suppressionCondition(suppressed)}`,
         UpdateExpression: "SET #state = :state, updatedAt = :at",
         ExpressionAttributeNames: { "#state": "state" },
-        ExpressionAttributeValues: { ":previous": finding.state, ":state": state, ":at": updatedAt },
+        ExpressionAttributeValues: { ":previous": finding.state, ":state": state, ":at": updatedAt, ":suppressed": suppressed },
       };
       const delta = Number(state === "open") - Number(finding.state === "open");
-      if (delta === 0) return writeIf(new UpdateCommand(update));
+      if (suppressed) return writeIf(new UpdateCommand(update));
       return writeIf(new TransactWriteCommand({
         TransactItems: [{ Update: update }, findingCountUpdate(finding.projectId, delta)],
       }));
@@ -312,7 +371,54 @@ export function createDynamoRepository(
         ExpressionAttributeValues: { ":pending": pendingNotification },
       }));
     },
+    async listAuditTrail(projectId, key) {
+      const prefix = auditPrefix(key);
+      const trail: AuditEntry[] = [];
+      for await (const item of allItems((page) => queryPage({ partition: projectPk(projectId), prefix }, page))) {
+        if (String(item.SK).startsWith(`${prefix}${item.timestamp}#`)) trail.push(record<AuditEntry>(item));
+      }
+      return trail;
+    },
+    writeAnalysis(finding, analysis, { timestamp, commenter, comments }) {
+      const prefix = `${auditPrefix(finding)}${timestamp}#`;
+      if (Buffer.byteLength(prefix) + 8 > 1024) throw new BadRequest("Finding key is too long to record an audit entry");
+      const actions: Transaction = [{ Update: {
+        TableName: tableName, Key: findingKey(finding.projectId, finding),
+        ConditionExpression: "#state = :state AND updatedAt = :previousAt AND " +
+          (finding.analysisRevision === undefined ? "attribute_not_exists(analysisRevision)" : "analysisRevision = :revision"),
+        UpdateExpression: "SET analysisState = :analysisState, analysisJustification = :justification, " +
+          "analysisResponse = :response, suppressed = :suppressed, analysisRevision = :at, updatedAt = :at" +
+          (analysis.details === undefined ? " REMOVE analysisDetails" : ", analysisDetails = :details"),
+        ExpressionAttributeNames: { "#state": "state" },
+        ExpressionAttributeValues: {
+          ":state": finding.state, ":previousAt": finding.updatedAt, ":at": timestamp,
+          ...(finding.analysisRevision === undefined ? {} : { ":revision": finding.analysisRevision }),
+          ":analysisState": analysis.state, ":justification": analysis.justification,
+          ":response": analysis.response, ":suppressed": analysis.suppressed,
+          ...(analysis.details === undefined ? {} : { ":details": analysis.details }),
+        },
+      } }];
+      // The timestamp is shared by this transaction's comments. Order the suffixes so
+      // DynamoDB returns the comments in the order they were produced.
+      const suffixes = new Set<string>();
+      while (suffixes.size < comments.length) suffixes.add(randomBytes(4).toString("hex"));
+      for (const [index, suffix] of [...suffixes].sort().entries()) {
+        actions.push({ Put: {
+          TableName: tableName,
+          Item: { PK: projectPk(finding.projectId), SK: prefix + suffix, timestamp, commenter, comment: comments[index] },
+          ConditionExpression: "attribute_not_exists(PK)",
+        } });
+      }
+      if (finding.state === "open" && finding.analysis.suppressed !== analysis.suppressed) {
+        actions.push(findingCountUpdate(finding.projectId, analysis.suppressed ? -1 : 1));
+      }
+      return writeIf(new TransactWriteCommand({ TransactItems: actions }), false);
+    },
 
+    async getPackage(purl) {
+      const item = await get(meta(purlPk(purl)));
+      return item && record<TrackedPackage>(item);
+    },
     async ensurePackage(purl) {
       await writeIf(new PutCommand({
         TableName: tableName, Item: { ...meta(purlPk(purl)), purl, GSI1PK: "PURLS", GSI1SK: "0" },
@@ -335,12 +441,18 @@ export function createDynamoRepository(
     },
     async cacheVulnerability(vulnerability) {
       await writeIf(new PutCommand({
-        TableName: tableName, Item: { ...vulnerability, ...meta(vulnPk(vulnerability.id)) },
+        TableName: tableName, Item: {
+          ...vulnerability, ...meta(vulnPk(vulnerability.id)),
+          GSI1PK: "VULNS", GSI1SK: `${vulnerability.published ?? vulnerability.modified}#${vulnerability.id}`,
+        },
         ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified",
         ExpressionAttributeNames: { "#modified": "modified" },
         ExpressionAttributeValues: { ":modified": vulnerability.modified },
       }));
     },
+    listVulnerabilities: (page) => mappedPage(
+      { partition: "VULNS", index: true, newestFirst: true }, page, record<Vulnerability>,
+    ),
 
     async getApiKey(hash) {
       const item = await get(meta(apiKeyPk(hash)));

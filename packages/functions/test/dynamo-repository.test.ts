@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { BatchWriteCommand, DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import { describe, expect, it, vi } from "vitest";
 import { createDynamoRepository } from "../src/adapters/dynamo-repository.js";
 import type { DynamoSend } from "../src/adapters/dynamo-repository.js";
+import { BadRequest } from "../src/errors.js";
 import { InvalidPageToken } from "../src/repository.js";
 import type { Finding } from "../src/repository.js";
 import { project, timestamp } from "./fakes.js";
@@ -10,7 +12,7 @@ import { project, timestamp } from "./fakes.js";
 const purl = "pkg:npm/%40scope/lib@1";
 const finding: Finding = {
   projectId: "p1", purl, vulnId: "OSV-1", state: "open", severity: "HIGH", firstSeenAt: timestamp,
-  updatedAt: timestamp, pendingNotification: "pending-1",
+  updatedAt: timestamp, pendingNotification: "pending-1", analysis: DEFAULT_ANALYSIS,
 };
 const findingKey = { PK: "PROJECT#p1", SK: `FINDING#${purl}#OSV-1` };
 const conditional = Object.assign(new Error("Condition failed"), { name: "ConditionalCheckFailedException" });
@@ -109,7 +111,7 @@ describe("DynamoRepository", () => {
       ExpressionAttributeValues: { ":partition": "PROJECT#p1", ":prefix": "COMP#" },
     });
 
-    const { projectId, ...attributes } = finding;
+    const { projectId, analysis, ...attributes } = finding;
     const lastKey = { PK: "PROJECT#p1", SK: `FINDING#${purl}#OSV-0` };
     send.mockResolvedValueOnce({ LastEvaluatedKey: lastKey })
       .mockResolvedValueOnce({ Items: [{ ...findingKey, ...attributes }], LastEvaluatedKey: findingKey });
@@ -125,6 +127,25 @@ describe("DynamoRepository", () => {
     await repository.findingsForPurl("p1", purl);
     expect(send.mock.calls[3]?.[0].input).toMatchObject({
       ExpressionAttributeValues: { ":partition": "PROJECT#p1", ":prefix": `FINDING#${purl}#` },
+    });
+
+    send.mockResolvedValueOnce({ Items: [{
+      ...findingKey, ...attributes, analysisState: "IN_TRIAGE", analysisJustification: "REQUIRES_CONFIGURATION",
+      analysisResponse: "UPDATE", analysisDetails: "details", suppressed: true,
+    }] });
+    expect(await repository.listFindings("p1", "all", {}, "true")).toEqual({
+      items: [{ ...finding, analysis: {
+        state: "IN_TRIAGE", justification: "REQUIRES_CONFIGURATION", response: "UPDATE", details: "details", suppressed: true,
+      } }],
+    });
+    expect(send.mock.calls[4]?.[0].input).toMatchObject({
+      FilterExpression: "suppressed = :suppressed",
+      ExpressionAttributeValues: { ":partition": "PROJECT#p1", ":prefix": "FINDING#", ":suppressed": true },
+    });
+    await repository.listFindings("p1", "resolved", {}, "false");
+    expect(send.mock.calls[5]?.[0].input).toMatchObject({
+      FilterExpression: "#state = :state AND (attribute_not_exists(suppressed) OR suppressed = :suppressed)",
+      ExpressionAttributeValues: { ":state": "resolved", ":suppressed": false },
     });
   });
 
@@ -162,7 +183,8 @@ describe("DynamoRepository", () => {
     const { send, repository } = setup();
     send.mockResolvedValueOnce({ Items: [{ PK: "PROJECT#p1" }, { PK: "PROJECT#p2" }] })
       .mockResolvedValueOnce({ Items: [
-        { PK: "PROJECT#p1", state: "open" }, { PK: "PROJECT#p2", state: "resolved" }, { PK: "PROJECT#p3", state: "suppressed" },
+        { PK: "PROJECT#p1", state: "open" }, { PK: "PROJECT#p2", state: "resolved" },
+        { PK: "PROJECT#p3", state: "open", suppressed: true },
       ] });
     expect(await repository.projectsForPurl(purl)).toEqual(["p1", "p2"]);
     expect(await repository.projectsForVulnerability("OSV-1")).toEqual(["p1", "p3"]);
@@ -182,17 +204,28 @@ describe("DynamoRepository", () => {
       } },
       { Update: { Key: { PK: "PROJECT#p1", SK: "META" }, ExpressionAttributeValues: { ":delta": 1 } } },
     ] });
-    expect(await repository.openFinding(finding, { ...finding, state: "resolved" })).toBe(true);
+    const open = { ...finding, summary: "New summary", cvssScore: 7.8 };
+    expect(await repository.openFinding(open, { ...finding, state: "resolved" })).toBe(true);
     const reopened = send.mock.calls[3]?.[0];
     if (!(reopened instanceof TransactWriteCommand)) throw new Error("Expected a transaction");
-    expect(reopened.input.TransactItems?.[1]?.Put).toMatchObject({
-      ConditionExpression: "#state = :resolved", ExpressionAttributeValues: { ":resolved": "resolved" },
-    });
+    expect(reopened.input.TransactItems?.[1]).toEqual({ Update: {
+      TableName: "Tracker", Key: findingKey,
+      ConditionExpression: "#state = :resolved AND (attribute_not_exists(suppressed) OR suppressed = :suppressed)",
+      UpdateExpression: "SET #state = :open, updatedAt = :at, severity = :severity, summary = :summary, cvssScore = :cvssScore, pendingNotification = :pendingNotification",
+      ExpressionAttributeNames: { "#state": "state" },
+      ExpressionAttributeValues: {
+        ":resolved": "resolved", ":open": "open", ":suppressed": false, ":at": timestamp, ":severity": "HIGH",
+        ":summary": "New summary", ":cvssScore": 7.8, ":pendingNotification": "pending-1",
+      },
+    } });
+    expect(reopened.input.TransactItems?.[2]?.Update?.ExpressionAttributeValues).toEqual({ ":delta": 1 });
     expect(await repository.setFindingState(finding, "resolved", timestamp)).toBe(true);
     expect(send.mock.calls[4]?.[0].input).toMatchObject({ TransactItems: [
       { Update: {
-        Key: findingKey, ConditionExpression: "#state = :previous",
-        ExpressionAttributeValues: { ":previous": "open", ":state": "resolved", ":at": timestamp },
+        Key: findingKey,
+        ConditionExpression: "#state = :previous AND (attribute_not_exists(suppressed) OR suppressed = :suppressed)",
+        UpdateExpression: "SET #state = :state, updatedAt = :at",
+        ExpressionAttributeValues: { ":previous": "open", ":state": "resolved", ":at": timestamp, ":suppressed": false },
       } },
       { Update: { ExpressionAttributeValues: { ":delta": -1 } } },
     ] });
@@ -200,6 +233,99 @@ describe("DynamoRepository", () => {
     expect(send.mock.calls[5]?.[0].input).toMatchObject({
       Key: findingKey, ConditionExpression: "pendingNotification = :pending", UpdateExpression: "REMOVE pendingNotification",
     });
+    const suppressed = { ...finding, analysis: { ...finding.analysis, suppressed: true }, pendingNotification: undefined };
+    expect(await repository.openFinding(suppressed, { ...suppressed, state: "resolved" })).toBe(true);
+    expect(send.mock.calls[6]?.[0].input).toMatchObject({
+      TransactItems: [
+        { ConditionCheck: { Key: { PK: "PROJECT#p1", SK: `COMP#${purl}` } } },
+        { Update: {
+          Key: findingKey, ConditionExpression: "#state = :resolved AND suppressed = :suppressed",
+          UpdateExpression: "SET #state = :open, updatedAt = :at, severity = :severity REMOVE summary, cvssScore, pendingNotification",
+        } },
+      ],
+    });
+    expect(await repository.setFindingState(suppressed, "resolved", timestamp)).toBe(true);
+    expect(send.mock.calls[7]?.[0]).toBeInstanceOf(UpdateCommand);
+    expect(send.mock.calls[7]?.[0].input).toMatchObject({
+      Key: findingKey, ConditionExpression: "#state = :previous AND suppressed = :suppressed",
+      UpdateExpression: "SET #state = :state, updatedAt = :at",
+    });
+  });
+
+  it("writes analysis, ordered audit entries and suppression counts in one guarded transaction", async () => {
+    const { send, repository } = setup();
+    const analysis = { ...DEFAULT_ANALYSIS, state: "IN_TRIAGE", suppressed: true } as const;
+    const audit = { timestamp, commenter: "reviewer@example.test", comments: ["Analysis: NOT_SET → IN_TRIAGE", "Suppressed", "Reviewing"] };
+    expect(await repository.writeAnalysis(finding, analysis, audit)).toBe(true);
+    const command = send.mock.calls[0]?.[0];
+    if (!(command instanceof TransactWriteCommand)) throw new Error("Expected a transaction");
+    const actions = command.input.TransactItems!;
+    expect(actions).toHaveLength(5);
+    expect(actions[0]).toEqual({ Update: {
+      TableName: "Tracker", Key: findingKey,
+      ConditionExpression: "#state = :state AND updatedAt = :previousAt AND attribute_not_exists(analysisRevision)",
+      UpdateExpression: "SET analysisState = :analysisState, analysisJustification = :justification, " +
+        "analysisResponse = :response, suppressed = :suppressed, analysisRevision = :at, updatedAt = :at REMOVE analysisDetails",
+      ExpressionAttributeNames: { "#state": "state" },
+      ExpressionAttributeValues: {
+        ":state": "open", ":previousAt": timestamp, ":at": timestamp, ":analysisState": "IN_TRIAGE",
+        ":justification": "NOT_SET", ":response": "NOT_SET", ":suppressed": true,
+      },
+    } });
+    const prefix = `AUDIT#${purl}#OSV-1#`;
+    const trailItems = actions.slice(1, 4).map(({ Put }, index) => {
+      expect(Put?.ConditionExpression).toBe("attribute_not_exists(PK)");
+      expect(Put?.Item).toEqual({
+        PK: "PROJECT#p1", SK: expect.stringMatching(/#[0-9a-f]{8}$/),
+        timestamp, commenter: audit.commenter, comment: audit.comments[index],
+      });
+      expect(Put?.Item?.SK.slice(0, -8)).toBe(`${prefix}${timestamp}#`);
+      return Put!.Item!;
+    });
+    const sortKeys = trailItems.map(({ SK }) => SK);
+    expect(sortKeys).toEqual([...new Set(sortKeys)].sort());
+    expect(actions[4]).toMatchObject({ Update: {
+      Key: { PK: "PROJECT#p1", SK: "META" }, UpdateExpression: "ADD openFindingCount :delta",
+      ExpressionAttributeValues: { ":delta": -1 },
+    } });
+
+    const recorded = { ...finding, analysisRevision: timestamp, analysis };
+    const next = { ...audit, timestamp: "2026-11-19T00:00:00.001Z", comments: ["Unsuppressed"] };
+    expect(await repository.writeAnalysis(recorded, { ...analysis, suppressed: false, details: "Done" }, next)).toBe(true);
+    expect(send.mock.calls[1]?.[0].input).toMatchObject({ TransactItems: [
+      { Update: {
+        ConditionExpression: expect.stringContaining("analysisRevision = :revision"),
+        UpdateExpression: expect.stringContaining("analysisDetails = :details"),
+        ExpressionAttributeValues: { ":revision": timestamp, ":details": "Done" },
+      } },
+      { Put: { Item: { comment: "Unsuppressed" } } },
+      { Update: { ExpressionAttributeValues: { ":delta": 1 } } },
+    ] });
+    send.mockRejectedValueOnce(canceled);
+    expect(await repository.writeAnalysis({ ...recorded, state: "resolved" }, DEFAULT_ANALYSIS, next)).toBe(false);
+    expect(send.mock.calls[2]?.[0].input).toMatchObject({ TransactItems: [
+      { Update: { ExpressionAttributeValues: { ":state": "resolved" } } }, { Put: { Item: { comment: "Unsuppressed" } } },
+    ] });
+
+    send.mockResolvedValueOnce({ Items: trailItems.slice(0, 1), LastEvaluatedKey: { PK: "PROJECT#p1", SK: sortKeys[0] } })
+      .mockResolvedValueOnce({ Items: trailItems.slice(1) });
+    expect(await repository.listAuditTrail("p1", finding)).toEqual(audit.comments.map((comment) =>
+      ({ timestamp, commenter: audit.commenter, comment })));
+    expect(send.mock.calls[3]?.[0].input).toMatchObject({
+      ConsistentRead: true, KeyConditionExpression: "PK = :partition AND begins_with(SK, :prefix)",
+      ExpressionAttributeValues: { ":partition": "PROJECT#p1", ":prefix": prefix },
+    });
+  });
+
+  it("rejects writes whose required audit sort key exceeds DynamoDB's size limit", async () => {
+    const { repository, send } = setup();
+    const audit = { timestamp, commenter: "reviewer", comments: ["Reviewed"] };
+    const auditOverhead = Buffer.byteLength(`AUDIT#${finding.purl}##${timestamp}#00000000`);
+    const vulnId = "A".repeat(1024 - auditOverhead);
+    expect(await repository.writeAnalysis({ ...finding, vulnId }, DEFAULT_ANALYSIS, audit)).toBe(true);
+    expect(() => repository.writeAnalysis({ ...finding, vulnId: vulnId + "A" }, DEFAULT_ANALYSIS, audit))
+      .toThrow(BadRequest);
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it("keeps package timestamps on ingest and uses the checked time in the rescan index", async () => {
@@ -224,6 +350,17 @@ describe("DynamoRepository", () => {
       IndexName: "GSI1", KeyConditionExpression: "GSI1PK = :partition AND GSI1SK < :before",
       ExpressionAttributeValues: { ":partition": "PURLS", ":before": timestamp },
     });
+    const item = { purl, lastCheckedAt: timestamp };
+    const key = { PK: `PURL#${purl}`, SK: "META", GSI1PK: "PURLS", GSI1SK: timestamp };
+    send.mockResolvedValueOnce({ Items: [{ ...item, ...key }] }).mockResolvedValueOnce({ Item: { ...item, ...key } });
+    expect(await repository.listPackages(undefined, {})).toEqual({ items: [item] });
+    expect(send.mock.calls[3]?.[0].input).toMatchObject({
+      IndexName: "GSI1", KeyConditionExpression: "GSI1PK = :partition", ExpressionAttributeValues: { ":partition": "PURLS" },
+    });
+    expect(await repository.getPackage(purl)).toEqual(item);
+    expect(send.mock.calls[4]?.[0].input).toMatchObject({
+      ConsistentRead: true, Key: { PK: key.PK, SK: key.SK },
+    });
   });
 
   it("caches OSV data and persists API keys by hash without returning it from lists", async () => {
@@ -233,7 +370,7 @@ describe("DynamoRepository", () => {
     } as const;
     await repository.cacheVulnerability({ ...vulnerability, aliases: [], cvssVectors: [], references: [] });
     expect(send.mock.calls[0]?.[0].input).toMatchObject({
-      Item: { PK: "VULN#OSV-1", SK: "META", ...vulnerability },
+      Item: { PK: "VULN#OSV-1", SK: "META", GSI1PK: "VULNS", GSI1SK: `${timestamp}#OSV-1`, ...vulnerability },
       ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified",
     });
     const key = { keyId: "key-id", name: "ci", createdAt: timestamp, prefix: "sbt_test" };
@@ -254,5 +391,28 @@ describe("DynamoRepository", () => {
       Key: { PK: dbKey.PK, SK: "META" }, ConditionExpression: "keyId = :keyId",
       ExpressionAttributeValues: { ":keyId": key.keyId },
     });
+  });
+
+  it("lists cached vulnerabilities by published time on GSI1 in descending order", async () => {
+    const { send, repository } = setup();
+    const published = "2026-10-01T00:00:00.000Z";
+    const vulnerability = {
+      id: "OSV-1", modified: timestamp, published, aliases: [], severity: "HIGH", cvssVectors: [],
+      cvssScore: 7.8, references: [], fetchedAt: timestamp,
+    } as const;
+    const value = { ...vulnerability, aliases: [], cvssVectors: [], references: [] };
+    const key = { PK: "VULN#OSV-1", SK: "META", GSI1PK: "VULNS", GSI1SK: `${published}#OSV-1` };
+    await repository.cacheVulnerability(value);
+    expect(send.mock.calls[0]?.[0].input).toMatchObject({ Item: { ...value, ...key } });
+    send.mockResolvedValueOnce({ Items: [{ ...value, ...key }], LastEvaluatedKey: key });
+    const first = await repository.listVulnerabilities({ limit: 1 });
+    expect(first.items).toEqual([value]);
+    expect(send.mock.calls[1]?.[0].input).toMatchObject({
+      IndexName: "GSI1", KeyConditionExpression: "GSI1PK = :partition", ScanIndexForward: false,
+      ExpressionAttributeValues: { ":partition": "VULNS" }, Limit: 1,
+    });
+    await repository.listVulnerabilities({ nextToken: first.nextToken });
+    expect(send.mock.calls[2]?.[0].input).toMatchObject({ ExclusiveStartKey: key });
+    await expect(repository.listPackages(undefined, { nextToken: first.nextToken })).rejects.toBeInstanceOf(InvalidPageToken);
   });
 });

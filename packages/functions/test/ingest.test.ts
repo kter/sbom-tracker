@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import { ingest } from "../src/services/ingest.js";
 import { memory, now, project, sqs, timestamp } from "./fakes.js";
 
@@ -39,10 +40,11 @@ describe("ingest", () => {
     db.packages.set(kept, { purl: kept, lastCheckedAt: "2026-10-01T00:00:00.000Z" });
     const finding = {
       projectId: "project space", purl: removed, vulnId: "OSV-1",
-      state: "open", severity: "HIGH", firstSeenAt: timestamp, updatedAt: timestamp,
+      state: "open", severity: "HIGH", firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS,
     } as const;
     db.storeFinding(finding);
-    db.storeFinding({ ...finding, vulnId: "OSV-2", state: "suppressed" });
+    const review = { ...DEFAULT_ANALYSIS, state: "FALSE_POSITIVE", suppressed: true } as const;
+    db.storeFinding({ ...finding, vulnId: "OSV-2", analysis: review });
     db.storeFinding({ ...finding, purl: kept });
 
     const readSbom = vi.fn(async () => bom([
@@ -62,6 +64,7 @@ describe("ingest", () => {
       { key: versionless, purl: versionless, name: "no-version", licenses: [] },
     ], [removed]);
     expect([...db.findings.values()].map(({ state }) => state)).toEqual(["resolved", "resolved", "open"]);
+    expect(await db.repository.getFinding("project space", { purl: removed, vulnId: "OSV-2" })).toMatchObject({ analysis: review });
     expect(db.packages.get(kept)?.lastCheckedAt).toBe("2026-10-01T00:00:00.000Z");
     expect(db.packages.get(versionless)).toEqual({ purl: versionless });
     expect(db.projects.get("project space")).toMatchObject({
@@ -97,7 +100,7 @@ describe("ingest", () => {
     await db.repository.writeComponents("p1", [{ key: removed, purl: removed, name: "old", licenses: [] }], []);
     db.storeFinding({
       projectId: "p1", purl: removed, vulnId: "OSV-1",
-      state: "open", severity: "HIGH", firstSeenAt: timestamp, updatedAt: timestamp,
+      state: "open", severity: "HIGH", firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS,
     });
     vi.spyOn(db.repository, "setFindingState").mockRejectedValueOnce(new Error("transient error"));
     const dependencies = { repository: db.repository, readSbom: async () => bom([]), send: vi.fn(), ...clock, id };

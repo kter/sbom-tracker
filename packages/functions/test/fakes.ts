@@ -1,6 +1,7 @@
 import type { APIGatewayProxyEventV2, APIGatewayRequestAuthorizerEventV2, SQSEvent } from "aws-lambda";
+import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import type {
-  ApiKey, Finding, Page, PageOptions, Project, ProjectComponent, TrackedPackage, TrackerRepository, Vulnerability,
+  ApiKey, AuditEntry, Finding, Page, PageOptions, Project, ProjectComponent, TrackedPackage, TrackerRepository, Vulnerability,
 } from "../src/repository.js";
 
 export const timestamp = "2026-11-19T00:00:00.000Z";
@@ -8,6 +9,13 @@ export const now = () => new Date(timestamp);
 
 export function project(id = "p1"): Project {
   return { id, name: id, version: "", createdAt: timestamp, componentCount: 0, openFindingCount: 0 };
+}
+
+export function finding(overrides: Partial<Finding> = {}): Finding {
+  return {
+    projectId: "p1", purl: "pkg:npm/library@1", vulnId: "OSV-1", state: "open", severity: "HIGH",
+    firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS, ...overrides,
+  };
 }
 
 function page<T>(items: T[], { limit = 50, nextToken }: PageOptions): Page<T> {
@@ -21,6 +29,7 @@ export function memory() {
   const ingestLeases = new Map<string, { token: string; expiresAt: string }>();
   const components = new Map<string, Map<string, ProjectComponent>>();
   const findings = new Map<string, Finding>();
+  const auditTrails = new Map<string, AuditEntry[]>();
   const packages = new Map<string, TrackedPackage>();
   const vulnerabilities = new Map<string, Vulnerability>();
   const apiKeys = new Map<string, ApiKey>();
@@ -31,7 +40,10 @@ export function memory() {
     const previous = findings.get(key);
     findings.set(key, finding);
     const owner = projects.get(finding.projectId);
-    if (owner) owner.openFindingCount += Number(finding.state === "open") - Number(previous?.state === "open");
+    if (owner) {
+      owner.openFindingCount += Number(finding.state === "open" && !finding.analysis.suppressed) -
+        Number(previous?.state === "open" && !previous.analysis.suppressed);
+    }
   }
 
   const repository: TrackerRepository = {
@@ -71,9 +83,10 @@ export function memory() {
       return [...components].filter(([, values]) => values.has(purl)).map(([id]) => id);
     },
     async getFinding(id, { purl, vulnId }) { return findings.get(findingId(id, purl, vulnId)); },
-    async listFindings(id, state, options) {
+    async listFindings(id, state, options, suppressed = "all") {
       return page([...findings.values()].filter((finding) =>
-        finding.projectId === id && (state === "all" || finding.state === state)), options);
+        finding.projectId === id && (state === "all" || finding.state === state) &&
+        (suppressed === "all" || finding.analysis.suppressed === (suppressed === "true"))), options);
     },
     async findingsForPurl(id, purl) {
       return [...findings.values()].filter((finding) => finding.projectId === id && finding.purl === purl);
@@ -84,13 +97,14 @@ export function memory() {
     },
     async openFinding(finding, previous) {
       const existing = findings.get(findingId(finding.projectId, finding.purl, finding.vulnId));
-      if (existing?.state !== previous?.state || !components.get(finding.projectId)?.has(finding.purl)) return false;
-      storeFinding(finding);
+      if (existing?.state !== previous?.state || existing?.analysis.suppressed !== previous?.analysis.suppressed ||
+          !components.get(finding.projectId)?.has(finding.purl)) return false;
+      storeFinding(existing ? { ...finding, analysis: existing.analysis, analysisRevision: existing.analysisRevision } : finding);
       return true;
     },
     async setFindingState(finding, state, updatedAt) {
       const existing = findings.get(findingId(finding.projectId, finding.purl, finding.vulnId));
-      if (!existing || existing.state !== finding.state) return false;
+      if (!existing || existing.state !== finding.state || existing.analysis.suppressed !== finding.analysis.suppressed) return false;
       storeFinding({ ...existing, state, updatedAt });
       return true;
     },
@@ -102,13 +116,30 @@ export function memory() {
         findings.set(key, cleared);
       }
     },
+    async listAuditTrail(id, { purl, vulnId }) { return [...(auditTrails.get(findingId(id, purl, vulnId)) ?? [])]; },
+    async writeAnalysis(finding, analysis, { timestamp, commenter, comments }) {
+      const key = findingId(finding.projectId, finding.purl, finding.vulnId);
+      const existing = findings.get(key);
+      if (!existing || existing.state !== finding.state || existing.updatedAt !== finding.updatedAt ||
+          existing.analysisRevision !== finding.analysisRevision) return false;
+      storeFinding({ ...existing, analysis, analysisRevision: timestamp, updatedAt: timestamp });
+      const trail = auditTrails.get(key) ?? [];
+      trail.push(...comments.map((comment) => ({ timestamp, commenter, comment })));
+      auditTrails.set(key, trail);
+      return true;
+    },
+    async getPackage(purl) { return packages.get(purl); },
     async ensurePackage(purl) { if (!packages.has(purl)) packages.set(purl, { purl }); },
     async markPackageChecked(purl, lastCheckedAt) { packages.set(purl, { purl, lastCheckedAt }); },
     async listPackages(before, options) {
-      return page([...packages.values()].filter((item) => (item.lastCheckedAt ?? "0") < before), options);
+      return page([...packages.values()].filter((item) => before === undefined || (item.lastCheckedAt ?? "0") < before), options);
     },
     async getVulnerability(id) { return vulnerabilities.get(id); },
     async cacheVulnerability(value) { vulnerabilities.set(value.id, value); },
+    async listVulnerabilities(options) {
+      const key = ({ published, modified, id }: Vulnerability) => `${published ?? modified}#${id}`;
+      return page([...vulnerabilities.values()].sort((a, b) => key(b).localeCompare(key(a))), options);
+    },
     async getApiKey(hash) { return apiKeys.get(hash); },
     async createApiKey(hash, key) { apiKeys.set(hash, key); },
     async listApiKeys(options) { return page([...apiKeys.values()], options); },

@@ -1,15 +1,12 @@
 import { createHash } from "node:crypto";
-import type { FindingKey } from "@sbom-tracker/core";
-import type { Finding, FindingState, PageOptions, TrackerRepository } from "../repository.js";
-
-export class NotFound extends Error {}
-export class Conflict extends Error {}
+import { Conflict, NotFound } from "../errors.js";
+import type { Finding, FindingState, PageOptions, SuppressionFilter, TrackerRepository } from "../repository.js";
 
 export function hashApiKey(rawKey: string): string {
   return createHash("sha256").update(rawKey).digest("hex");
 }
 
-function publicFinding({ pendingNotification, ...finding }: Finding) {
+export function publicFinding({ pendingNotification, analysisRevision, ...finding }: Finding) {
   const findingId = Buffer.from(JSON.stringify([finding.purl, finding.vulnId])).toString("base64url");
   return { ...finding, findingId };
 }
@@ -49,22 +46,9 @@ export function createProjectsService({
       const url = await presignUpload(`sboms/${projectId}/${uploadId}.json`, uploadUrlTtl);
       return { uploadId, url, expiresIn: uploadUrlTtl };
     },
-    async listFindings(projectId: string, state: FindingState | "all", page: PageOptions) {
-      const result = await repository.listFindings(projectId, state, page);
+    async listFindings(projectId: string, state: FindingState | "all", page: PageOptions, suppressed: SuppressionFilter) {
+      const result = await repository.listFindings(projectId, state, page, suppressed);
       return { ...result, items: result.items.map(publicFinding) };
-    },
-    async setFindingState(projectId: string, key: FindingKey, state: "open" | "suppressed") {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const finding = await repository.getFinding(projectId, key);
-        if (!finding) throw new NotFound("Finding not found");
-        if (finding.state === "resolved") throw new Conflict("Resolved findings cannot be changed manually");
-        if (finding.state === state) return publicFinding(finding);
-        const updatedAt = now().toISOString();
-        if (await repository.setFindingState(finding, state, updatedAt)) {
-          return publicFinding({ ...finding, state, updatedAt });
-        }
-      }
-      throw new Conflict("Finding changed concurrently");
     },
     async getVulnerability(vulnId: string) {
       const vulnerability = await repository.getVulnerability(vulnId);

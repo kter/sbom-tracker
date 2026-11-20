@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRouter, json, jsonBody } from "../src/http/router.js";
-import { auth, http, memory, project, timestamp } from "./fakes.js";
+import { auth, finding, http, memory, project, timestamp } from "./fakes.js";
 
 const aws = vi.hoisted(() => ({ repository: vi.fn(), presigner: vi.fn() }));
 vi.mock("../src/adapters/dynamo-repository.js", () => ({ createDynamoRepository: aws.repository }));
@@ -24,6 +25,7 @@ afterEach(() => {
 });
 
 const body = (value: unknown) => ({ body: JSON.stringify(value) });
+const findingIdFor = (purl: string, vulnId: string) => Buffer.from(JSON.stringify([purl, vulnId])).toString("base64url");
 
 async function api() {
   const db = memory();
@@ -107,45 +109,116 @@ describe("API handler", () => {
     expect(JSON.parse(components.body!).items).toHaveLength(1);
   });
 
-  it("filters findings, validates manual transitions and returns cached vulnerabilities with affected projects", async () => {
+  it("filters UI and CI findings, removes manual transitions and exposes scores on vulnerability detail", async () => {
     const { db, handler } = await api();
     const purl = "pkg:npm/%40scope/library@1";
-    const finding = {
-      purl, projectId: "p1", vulnId: "OSV-1", state: "open",
-      severity: "HIGH", firstSeenAt: timestamp, updatedAt: timestamp, pendingNotification: "internal",
-    } as const;
-    db.storeFinding(finding);
-    db.storeFinding({ ...finding, vulnId: "OSV-2", state: "resolved" });
-    db.storeFinding({ ...finding, projectId: "p2", state: "resolved" });
+    const value = finding({ purl, pendingNotification: "internal", cvssScore: 7.8 });
+    db.storeFinding(value);
+    db.storeFinding({ ...value, vulnId: "OSV-2", state: "resolved" });
+    db.storeFinding({ ...value, vulnId: "OSV-3", analysis: { ...DEFAULT_ANALYSIS, suppressed: true } });
+    db.storeFinding({ ...value, projectId: "p2", state: "resolved" });
     db.vulnerabilities.set("OSV-1", {
-      id: "OSV-1", modified: timestamp, severity: "HIGH", cvssVectors: [], aliases: [], references: [], fetchedAt: timestamp,
+      id: "OSV-1", modified: timestamp, severity: "HIGH", cvssVectors: [], cvssScore: 7.8, aliases: [], references: [], fetchedAt: timestamp,
     });
     const ciPath = "/v1/projects/p1/findings";
     const uiPath = "/ui/projects/p1/findings";
-    const findingId = Buffer.from(JSON.stringify([purl, "OSV-1"])).toString("base64url");
+    const findingId = findingIdFor(purl, "OSV-1");
     const { items } = JSON.parse((await handler(http("GET", ciPath))).body!);
     expect(items).toHaveLength(1);
-    expect(items[0]).toMatchObject({ purl, findingId, state: "open" });
+    expect(items[0]).toMatchObject({ purl, findingId, state: "open", analysis: DEFAULT_ANALYSIS, cvssScore: 7.8 });
     expect(items[0]).not.toHaveProperty("pendingNotification");
     const all = await handler(http("GET", uiPath, { queryStringParameters: { state: "all" } }));
     expect(JSON.parse(all.body!).items).toHaveLength(2);
-    expect(await handler(http("GET", uiPath, { queryStringParameters: { state: "bad" } }))).toMatchObject({ statusCode: 400 });
-    expect(await handler(http("PATCH", `${uiPath}/${findingId}`, body({ state: "resolved" })))).toMatchObject({ statusCode: 400 });
-    expect(await handler(http("PATCH", `${uiPath}/bad`, body({ state: "open" })))).toMatchObject({ statusCode: 400 });
-    const normalizedId = Buffer.from(JSON.stringify(["pkg:npm/@scope/library@1", "OSV-1"])).toString("base64url");
-    const patched = await handler(http("PATCH", `${uiPath}/${normalizedId}`, body({ state: "suppressed" })));
-    expect(JSON.parse(patched.body!)).toMatchObject({ state: "suppressed", findingId });
-    const missingId = Buffer.from(JSON.stringify([purl, "missing"])).toString("base64url");
-    expect(await handler(http("PATCH", `${uiPath}/${missingId}`, body({ state: "open" })))).toMatchObject({ statusCode: 404 });
-    const resolvedId = Buffer.from(JSON.stringify([purl, "OSV-2"])).toString("base64url");
-    for (const state of ["open", "suppressed"]) {
-      expect(await handler(http("PATCH", `${uiPath}/${resolvedId}`, body({ state })))).toMatchObject({ statusCode: 409 });
+    const suppressed = await handler(http("GET", uiPath, { queryStringParameters: { suppressed: "true" } }));
+    expect(JSON.parse(suppressed.body!).items).toMatchObject([{ vulnId: "OSV-3", state: "open", analysis: { suppressed: true } }]);
+    const inclusive = await handler(http("GET", ciPath, { queryStringParameters: { state: "all", includeSuppressed: "true" } }));
+    expect(JSON.parse(inclusive.body!).items).toHaveLength(3);
+    for (const path of [uiPath, ciPath]) {
+      expect(await handler(http("GET", path, { queryStringParameters: { state: "suppressed" } }))).toMatchObject({ statusCode: 400 });
     }
+    expect(await handler(http("GET", uiPath, { queryStringParameters: { suppressed: "invalid" } }))).toMatchObject({ statusCode: 400 });
+    expect(await handler(http("PATCH", `${uiPath}/${findingId}`, body({ state: "open" })))).toMatchObject({ statusCode: 404 });
     const stillResolved = await handler(http("GET", uiPath, { queryStringParameters: { state: "resolved" } }));
     expect(JSON.parse(stillResolved.body!).items).toMatchObject([{ vulnId: "OSV-2", state: "resolved" }]);
     const cached = await handler(http("GET", "/ui/vulns/OSV-1"));
-    expect(JSON.parse(cached.body!)).toMatchObject({ id: "OSV-1", projectIds: ["p1"] });
+    expect(JSON.parse(cached.body!)).toMatchObject({ id: "OSV-1", projectIds: ["p1"], cvssScore: 7.8 });
     expect(await handler(http("GET", "/ui/vulns/missing"))).toMatchObject({ statusCode: 404 });
+  });
+
+  it("validates analysis updates and records JWT commenter fallbacks on the UI routes", async () => {
+    const { db, handler } = await api();
+    const value = finding({ purl: "pkg:npm/%40scope/library@1", state: "resolved", pendingNotification: "internal" });
+    db.storeFinding(value);
+    const base = "/ui/projects/p1/findings";
+    const path = `${base}/${findingIdFor("pkg:npm/@scope/library@1", value.vulnId)}/analysis`;
+    const initial = await handler(http("GET", path));
+    expect(initial.statusCode).toBe(200);
+    expect(JSON.parse(initial.body!)).toMatchObject({ finding: { state: "resolved", analysis: DEFAULT_ANALYSIS }, trail: [] });
+    expect(await handler(http("GET", `${base}/bad/analysis`))).toMatchObject({ statusCode: 400 });
+    const missing = `${base}/${findingIdFor(value.purl, "missing")}/analysis`;
+    expect(await handler(http("GET", missing))).toMatchObject({ statusCode: 404 });
+    expect(await handler(http("PUT", missing, body({})))).toMatchObject({ statusCode: 404 });
+    expect(await handler(http("PUT", path.replace("/ui/", "/v1/"), body({})))).toMatchObject({ statusCode: 404 });
+
+    for (const update of [
+      { analysisState: "open" }, { analysisJustification: null }, { analysisResponse: "NO" }, { suppressed: "true" },
+      { analysisDetails: 5 }, { analysisDetails: "x".repeat(4001) }, { comment: "x".repeat(4001) },
+    ]) {
+      expect(await handler(http("PUT", path, body(update)))).toMatchObject({ statusCode: 400 });
+    }
+    const cases: [Record<string, string>, string][] = [
+      [{ email: "reviewer@example.test", "cognito:username": "other", sub: "also-other" }, "reviewer@example.test"],
+      [{ "cognito:username": "reviewer", sub: "also-other" }, "reviewer"],
+      [{ sub: "claim-sub" }, "claim-sub"],
+      [{}, "unknown"],
+    ];
+    for (const [claims, commenter] of cases) {
+      const event = http("PUT", path, body({ comment: "Reviewed", analysisState: "IN_TRIAGE", analysisDetails: "x".repeat(4000) }));
+      const requestContext = { ...event.requestContext, authorizer: { jwt: { claims, scopes: [] } } };
+      const response = await handler({ ...event, requestContext });
+      expect(response.statusCode).toBe(200);
+      const { finding, trail } = JSON.parse(response.body!);
+      expect(finding).toMatchObject({ state: "resolved", analysis: { state: "IN_TRIAGE" } });
+      expect(finding).not.toHaveProperty("pendingNotification");
+      expect(finding).not.toHaveProperty("analysisRevision");
+      expect(trail.at(-1)).toMatchObject({ comment: "Reviewed", commenter });
+    }
+    vi.spyOn(db.repository, "writeAnalysis").mockResolvedValue(false);
+    expect(await handler(http("PUT", path, body({ comment: "Conflict" })))).toMatchObject({ statusCode: 409 });
+  });
+
+  it("routes portfolio queries and rejects invalid filters, pagination and component IDs", async () => {
+    const { db, handler } = await api();
+    const value = finding({ cvssScore: 7.8 });
+    db.projects.set("p1", project());
+    db.storeFinding(value);
+    db.packages.set(value.purl, { purl: value.purl });
+    db.vulnerabilities.set(value.vulnId, {
+      id: value.vulnId, modified: timestamp, severity: "HIGH", cvssScore: 7.8, cvssVectors: [], aliases: [],
+      references: [], fetchedAt: timestamp,
+    });
+    const get = (path: string, queryStringParameters: Record<string, string> = {}) =>
+      handler(http("GET", path, { queryStringParameters }));
+    expect(JSON.parse((await get("/ui/components", { q: "LIBRARY", limit: "1" })).body!))
+      .toMatchObject({ items: [{ purl: value.purl, name: "library" }] });
+    expect(JSON.parse((await get("/ui/component", { purl: value.purl })).body!)).toMatchObject({ purl: value.purl });
+    expect(await get("/ui/component")).toMatchObject({ statusCode: 400 });
+    expect(await get("/ui/component", { purl: "pkg:npm/missing@1" })).toMatchObject({ statusCode: 404 });
+    expect(JSON.parse((await get("/ui/vulnerabilities", { q: "osv", severity: "HIGH" })).body!))
+      .toMatchObject({ items: [{ id: value.vulnId, cvssScore: 7.8, affectedProjectCount: 1 }] });
+    expect(JSON.parse((await get("/ui/findings", { groupBy: "vulnerability", state: "all", suppressed: "all" })).body!))
+      .toMatchObject({ items: [{ vulnId: value.vulnId, projectCount: 1 }], total: 1 });
+    expect(JSON.parse((await get("/ui/findings", { offset: "1" })).body!)).toEqual({ items: [], total: 1 });
+
+    expect(await get("/ui/components", { limit: "0" })).toMatchObject({ statusCode: 400 });
+    expect(await get("/ui/vulnerabilities", { severity: "high" })).toMatchObject({ statusCode: 400 });
+    const invalidQueries: Record<string, string>[] = [
+      { offset: "-1" }, { offset: "1.5" }, { offset: "9007199254740992" }, { limit: "201" },
+      { state: "bad" }, { severity: "bad" }, { analysisState: "bad" }, { suppressed: "bad" }, { groupBy: "project" },
+    ];
+    for (const query of invalidQueries) {
+      expect(await get("/ui/findings", query)).toMatchObject({ statusCode: 400 });
+    }
   });
 
   it("returns raw keys only on creation and supports authorization and revocation", async () => {

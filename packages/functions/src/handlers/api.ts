@@ -1,14 +1,21 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import type { APIGatewayProxyEventV2 } from "aws-lambda";
-import { normalizePurl } from "@sbom-tracker/core";
+import type { APIGatewayProxyEventV2, APIGatewayProxyEventV2WithJWTAuthorizer } from "aws-lambda";
+import { isAnalysisJustification, isAnalysisResponse, isAnalysisState, isSeverityLevel, normalizePurl } from "@sbom-tracker/core";
 import { createUploadPresigner } from "../adapters/aws.js";
 import { createDynamoRepository } from "../adapters/dynamo-repository.js";
 import { requiredEnv, uploadUrlTtlSeconds } from "../config.js";
-import { BadRequest, createRouter, json, jsonBody } from "../http/router.js";
+import { BadRequest } from "../errors.js";
+import { createRouter, json, jsonBody } from "../http/router.js";
+import { createAnalysisService } from "../services/analysis.js";
+import type { AnalysisUpdate } from "../services/analysis.js";
+import { createPortfolioService } from "../services/portfolio.js";
 import { createProjectsService } from "../services/projects.js";
 
+const repository = createDynamoRepository(requiredEnv("TABLE_NAME"));
+const analysis = createAnalysisService(repository);
+const portfolio = createPortfolioService(repository);
 const projects = createProjectsService({
-  repository: createDynamoRepository(requiredEnv("TABLE_NAME")),
+  repository,
   presignUpload: createUploadPresigner(requiredEnv("BUCKET_NAME")),
   uploadUrlTtl: uploadUrlTtlSeconds(),
   now: () => new Date(),
@@ -54,18 +61,60 @@ function findingKey(id: string | undefined) {
   return { purl, vulnId };
 }
 
-async function listFindings(event: APIGatewayProxyEventV2, { projectId }: Record<string, string>) {
-  const state = event.queryStringParameters?.state ?? "open";
-  if (state !== "open" && state !== "all" && state !== "resolved" && state !== "suppressed") {
-    throw new BadRequest("Invalid finding state");
+function findingState(state = "open") {
+  if (state !== "open" && state !== "resolved" && state !== "all") throw new BadRequest("Invalid finding state");
+  return state;
+}
+
+function suppressionFilter(suppressed = "false") {
+  if (suppressed !== "false" && suppressed !== "true" && suppressed !== "all") throw new BadRequest("Invalid suppressed filter");
+  return suppressed;
+}
+
+function severityFilter(severity?: string) {
+  if (severity !== undefined && !isSeverityLevel(severity)) throw new BadRequest("Invalid severity");
+  return severity;
+}
+
+function analysisText(value: unknown, field: string) {
+  if (value !== undefined && (typeof value !== "string" || value.length > 4000)) {
+    throw new BadRequest(`${field} must be a string of at most 4000 characters`);
   }
-  return json(200, await projects.listFindings(resourceId(projectId), state, pagination(event)));
+  return value;
+}
+
+function analysisUpdate(event: APIGatewayProxyEventV2): AnalysisUpdate {
+  const { analysisState, analysisJustification, analysisResponse, analysisDetails, suppressed, comment } = jsonBody(event);
+  if (analysisState !== undefined && !isAnalysisState(analysisState)) throw new BadRequest("Invalid analysisState");
+  if (analysisJustification !== undefined && !isAnalysisJustification(analysisJustification)) {
+    throw new BadRequest("Invalid analysisJustification");
+  }
+  if (analysisResponse !== undefined && !isAnalysisResponse(analysisResponse)) throw new BadRequest("Invalid analysisResponse");
+  if (suppressed !== undefined && typeof suppressed !== "boolean") throw new BadRequest("suppressed must be a boolean");
+  return {
+    analysisState, analysisJustification, analysisResponse, suppressed,
+    analysisDetails: analysisText(analysisDetails, "analysisDetails"), comment: analysisText(comment, "comment"),
+  };
+}
+
+function auditCommenter(event: APIGatewayProxyEventV2): string {
+  const claims = (event as APIGatewayProxyEventV2WithJWTAuthorizer).requestContext.authorizer?.jwt?.claims;
+  for (const name of ["email", "cognito:username", "sub"]) {
+    const value = claims?.[name];
+    if (typeof value === "string" && value) return value;
+  }
+  return "unknown";
 }
 
 export const handler = createRouter([
   ["POST", "/v1/projects/:projectId/bom-uploads", async (_event, { projectId }) =>
     json(200, await projects.createUpload(resourceId(projectId)))],
-  ["GET", "/v1/projects/:projectId/findings", listFindings],
+  ["GET", "/v1/projects/:projectId/findings", async (event, { projectId }) => {
+    const { state, includeSuppressed } = event.queryStringParameters ?? {};
+    return json(200, await projects.listFindings(
+      resourceId(projectId), findingState(state), pagination(event), includeSuppressed === "true" ? "all" : "false",
+    ));
+  }],
   ["GET", "/ui/projects", async (event) => json(200, await projects.listProjects(pagination(event)))],
   ["POST", "/ui/projects", async (event) => {
     const body = jsonBody(event);
@@ -79,11 +128,37 @@ export const handler = createRouter([
     json(200, await projects.getProject(resourceId(projectId)))],
   ["GET", "/ui/projects/:projectId/components", async (event, { projectId }) =>
     json(200, await projects.listComponents(resourceId(projectId), pagination(event)))],
-  ["GET", "/ui/projects/:projectId/findings", listFindings],
-  ["PATCH", "/ui/projects/:projectId/findings/:findingId", async (event, { projectId, findingId }) => {
-    const { state } = jsonBody(event);
-    if (state !== "open" && state !== "suppressed") throw new BadRequest("state must be open or suppressed");
-    return json(200, await projects.setFindingState(resourceId(projectId), findingKey(findingId), state));
+  ["GET", "/ui/projects/:projectId/findings", async (event, { projectId }) => {
+    const { state, suppressed } = event.queryStringParameters ?? {};
+    return json(200, await projects.listFindings(
+      resourceId(projectId), findingState(state), pagination(event), suppressionFilter(suppressed),
+    ));
+  }],
+  ["GET", "/ui/projects/:projectId/findings/:findingId/analysis", async (_event, { projectId, findingId }) =>
+    json(200, await analysis.getAnalysis(resourceId(projectId), findingKey(findingId)))],
+  ["PUT", "/ui/projects/:projectId/findings/:findingId/analysis", async (event, { projectId, findingId }) =>
+    json(200, await analysis.recordAnalysis(
+      resourceId(projectId), findingKey(findingId), analysisUpdate(event), auditCommenter(event), new Date(),
+    ))],
+  ["GET", "/ui/components", async (event) =>
+    json(200, await portfolio.listComponents({ ...pagination(event), q: event.queryStringParameters?.q }))],
+  ["GET", "/ui/component", async (event) =>
+    json(200, await portfolio.getComponent(event.queryStringParameters?.purl ?? ""))],
+  ["GET", "/ui/vulnerabilities", async (event) => {
+    const { q, severity } = event.queryStringParameters ?? {};
+    return json(200, await portfolio.listVulnerabilities({ ...pagination(event), q, severity: severityFilter(severity) }));
+  }],
+  ["GET", "/ui/findings", async (event) => {
+    const { state, suppressed, severity, analysisState, q, groupBy, offset = "0" } = event.queryStringParameters ?? {};
+    if (analysisState !== undefined && !isAnalysisState(analysisState)) throw new BadRequest("Invalid analysisState");
+    if (groupBy !== undefined && groupBy !== "vulnerability") throw new BadRequest("Invalid groupBy");
+    if (!/^\d+$/.test(offset) || !Number.isSafeInteger(Number(offset))) {
+      throw new BadRequest("offset must be a non-negative integer");
+    }
+    return json(200, await portfolio.listPortfolioFindings({
+      state: findingState(state), suppressed: suppressionFilter(suppressed), severity: severityFilter(severity),
+      analysisState, q, groupBy, limit: pagination(event).limit, offset: Number(offset),
+    }));
   }],
   ["GET", "/ui/vulns/:vulnId", async (_event, { vulnId }) =>
     json(200, await projects.getVulnerability(resourceId(vulnId)))],
