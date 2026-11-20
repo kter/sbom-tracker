@@ -8,6 +8,12 @@ profile="${AWS_PROFILE:-dev}"
 region="${AWS_REGION:-ap-northeast-1}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
+# Lambda code is bundled from the working tree, so uncommitted edits would be deployed.
+if [[ -n "$(git -C "$root" status --porcelain -- packages scripts)" && "${ALLOW_DIRTY:-}" != 1 ]]; then
+  echo "Uncommitted changes under packages/ or scripts/. Commit them or set ALLOW_DIRTY=1." >&2
+  exit 1
+fi
+
 # The web build must exist: without packages/web/dist the stack drops the SPA deployment.
 (cd "$root" && npm run build -w @sbom-tracker/web)
 
