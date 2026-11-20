@@ -268,6 +268,34 @@ describe("TrackerStack", () => {
       .toThrow("GitHub CI role needs both CDK context values: githubOidcProviderArn, githubSubjectPattern.");
   });
 
+  it("alarms to the notification topic when either DLQ has messages", () => {
+    const topic = { Ref: template.getResourceId("AWS::SNS::Topic") };
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 2);
+    const alarms = Object.values(template.findResources("AWS::CloudWatch::Alarm")) as { Properties: Record<string, unknown> }[];
+    const dlqIds = Object.entries(template.findResources("AWS::SQS::Queue"))
+      .filter(([, queue]) => (queue as { Properties: { MessageRetentionPeriod?: number } }).Properties.MessageRetentionPeriod === 1209600)
+      .map(([id]) => id).sort();
+    expect(dlqIds).toHaveLength(2);
+    const alarmedQueues = alarms.map((alarm) => {
+      expect(alarm.Properties).toMatchObject({
+        MetricName: "ApproximateNumberOfMessagesVisible",
+        Namespace: "AWS/SQS",
+        Statistic: "Maximum",
+        Period: 300,
+        Threshold: 1,
+        EvaluationPeriods: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        TreatMissingData: "notBreaching",
+        AlarmActions: [topic],
+        OKActions: [topic],
+      });
+      const [dimension] = alarm.Properties.Dimensions as { Name: string; Value: { "Fn::GetAtt": [string, string] } }[];
+      expect(dimension!.Name).toBe("QueueName");
+      return dimension!.Value["Fn::GetAtt"][0];
+    }).sort();
+    expect(alarmedQueues).toEqual(dlqIds);
+  });
+
   it("schedules Rescan for 18:00 UTC every day", () => {
     template.hasResourceProperties("AWS::Scheduler::Schedule", {
       ScheduleExpression: "cron(0 18 * * ? *)",

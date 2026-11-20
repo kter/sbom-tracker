@@ -24,6 +24,8 @@ import { LambdaInvoke } from "aws-cdk-lib/aws-scheduler-targets";
 import { Topic } from "aws-cdk-lib/aws-sns";
 import { EmailSubscription } from "aws-cdk-lib/aws-sns-subscriptions";
 import * as sqs from "aws-cdk-lib/aws-sqs";
+import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
+import { SnsAction } from "aws-cdk-lib/aws-cloudwatch-actions";
 import type { Construct } from "constructs";
 
 const repoRoot = join(import.meta.dirname, "../../..");
@@ -103,6 +105,20 @@ export class TrackerStack extends Stack {
     const notifyEmail: unknown = this.node.tryGetContext("notifyEmail");
     if (typeof notifyEmail === "string" && notifyEmail.trim()) {
       notifyTopic.addSubscription(new EmailSubscription(notifyEmail.trim()));
+    }
+
+    // Messages land in a DLQ only after five failed attempts, so any message there needs a look.
+    for (const [id, { dlq }] of [["Ingest", ingest], ["Analyze", analyze]] as const) {
+      const alarm = dlq.metricApproximateNumberOfMessagesVisible({ period: Duration.minutes(5), statistic: "Maximum" })
+        .createAlarm(this, `${id}DLQAlarm`, {
+          alarmDescription: `Messages in the ${id} dead-letter queue. Check the ${id} Lambda logs.`,
+          threshold: 1,
+          evaluationPeriods: 1,
+          comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        });
+      alarm.addAlarmAction(new SnsAction(notifyTopic));
+      alarm.addOkAction(new SnsAction(notifyTopic));
     }
 
     const tableEnv = { TABLE_NAME: table.tableName };
