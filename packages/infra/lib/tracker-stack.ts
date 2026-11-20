@@ -70,15 +70,20 @@ export class TrackerStack extends Stack {
     const githubSubjectPattern: unknown = this.node.tryGetContext("githubSubjectPattern");
     let ciRoleArn: string | undefined;
     if ([githubOidcProviderArn, githubSubjectPattern].some((value) => value !== undefined && value !== "")) {
+      // One pattern or a list. New GitHub repositories send an immutable subject
+      // (repo:owner@ownerId/name@repoId:...), older ones repo:owner/name:..., so a
+      // deployment usually lists both forms.
+      const subjectPatterns = (Array.isArray(githubSubjectPattern) ? githubSubjectPattern : [githubSubjectPattern])
+        .map((pattern: unknown) => (typeof pattern === "string" ? pattern.trim() : ""));
       if (typeof githubOidcProviderArn !== "string" || !githubOidcProviderArn.trim() ||
-          typeof githubSubjectPattern !== "string" || !githubSubjectPattern.trim()) {
+          subjectPatterns.length === 0 || subjectPatterns.some((pattern) => !pattern)) {
         throw new Error("GitHub CI role needs both CDK context values: githubOidcProviderArn, githubSubjectPattern.");
       }
       const provider = iam.OpenIdConnectProvider.fromOpenIdConnectProviderArn(this, "GitHubOidcProvider", githubOidcProviderArn.trim());
       const role = new iam.Role(this, "CiRole", {
         assumedBy: new iam.WebIdentityPrincipal(provider.openIdConnectProviderArn, {
           StringEquals: { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
-          StringLike: { "token.actions.githubusercontent.com:sub": githubSubjectPattern.trim() },
+          StringLike: { "token.actions.githubusercontent.com:sub": subjectPatterns.length === 1 ? subjectPatterns[0] : subjectPatterns },
         }),
         maxSessionDuration: Duration.hours(1),
         description: "Allows GitHub Actions to upload SBOMs to S3.",

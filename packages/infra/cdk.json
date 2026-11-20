@@ -7,6 +7,9 @@
     "hostedZoneName": "dev.devtools.site",
     "webCertificateArn": "arn:aws:acm:us-east-1:031921999648:certificate/37e77434-4968-4e82-9eb4-fc5c8916fbfb",
     "githubOidcProviderArn": "arn:aws:iam::031921999648:oidc-provider/token.actions.githubusercontent.com",
-    "githubSubjectPattern": "repo:kter/*"
+    "githubSubjectPattern": [
+      "repo:kter/*",
+      "repo:kter@1344193/*"
+    ]
   }
 }

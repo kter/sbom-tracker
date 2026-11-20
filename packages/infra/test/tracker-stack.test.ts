@@ -232,6 +232,27 @@ describe("TrackerStack", () => {
     }]]);
   });
 
+  it("accepts several GitHub subject patterns for legacy and immutable subjects", () => {
+    const patterns = ["repo:kter/*", "repo:kter@1344193/*"];
+    const app = new App({ context: { ...testContext, ...githubContext, githubSubjectPattern: patterns } });
+    Template.fromStack(new TrackerStack(app, "MultiSubjectTest")).hasResourceProperties("AWS::IAM::Role", {
+      AssumeRolePolicyDocument: {
+        Statement: [Match.objectLike({
+          Condition: {
+            StringEquals: { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
+            StringLike: { "token.actions.githubusercontent.com:sub": patterns },
+          },
+        })],
+      },
+    });
+  });
+
+  it("rejects an empty GitHub subject pattern list", () => {
+    const app = new App({ context: { ...testContext, ...githubContext, githubSubjectPattern: [] } });
+    expect(() => new TrackerStack(app, "EmptySubjectTest"))
+      .toThrow("GitHub CI role needs both CDK context values");
+  });
+
   it("omits the CI role and output when neither GitHub context value is set", () => {
     template.resourcePropertiesCountIs("AWS::IAM::Role", {
       AssumeRolePolicyDocument: {
