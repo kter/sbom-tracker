@@ -35,8 +35,10 @@ describe("route queries", () => {
   it("adds, replaces and clears keys while preserving unrelated keys and the hash", () => {
     expect(withQuery("/audit?q=old&q=older&state=resolved&offset=100#top?unused", {
       q: "new + value", groupBy: "vulnerability", offset: undefined,
-    })).toBe("/audit?q=new+%2B+value&state=resolved&groupBy=vulnerability#top?unused");
+    })).toBe("/audit?q=new%20%2B%20value&state=resolved&groupBy=vulnerability#top?unused");
     expect(withQuery("/audit?q=old#top", { q: undefined })).toBe("/audit#top");
+    expect(withQuery("/ui/components", { q: "left pad+x" })).toBe("/ui/components?q=left%20pad%2Bx");
+    expect(readQuery(withQuery("/a", { q: "a b+c" })).get("q")).toBe("a b+c");
     expect(withQuery("/audit", { offset: 0 })).toBe("/audit?offset=0");
     expect(readQuery("/audit#section?q=ignored").has("q")).toBe(false);
   });

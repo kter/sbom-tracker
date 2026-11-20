@@ -79,7 +79,7 @@ describe("UI API requests", () => {
     await expect(api.listVulnerabilities({ severity: "HIGH", q: "CVE:1", nextToken: "next+" })).resolves.toEqual(page);
 
     expect(fetcher.mock.calls.map(([url, init]) => [url, init?.method, init?.body])).toEqual([
-      [`${base}/ui/components?q=foo+%2B+bar&limit=12&nextToken=cursor%2F%3D`, "GET", undefined],
+      [`${base}/ui/components?q=foo%20%2B%20bar&limit=12&nextToken=cursor%2F%3D`, "GET", undefined],
       [`${base}/ui/component?purl=pkg%3Anpm%2F%2540example%2Fa%401.0.0%3Fx%3Da%2Bb%23dist`, "GET", undefined],
       [`${base}/ui/vulnerabilities?severity=HIGH&q=CVE%3A1&nextToken=next%2B`, "GET", undefined],
     ]);
