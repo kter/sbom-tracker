@@ -11,15 +11,15 @@
     "@types/aws-lambda": "^8.10.164",
     "@types/node": "^22.20.5",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.7"
+    "vitest": "^4.1.12"
   },
   "dependencies": {
-    "@sbom-tracker/core": "0.0.0",
     "@aws-sdk/client-dynamodb": "^3.1172.0",
     "@aws-sdk/client-s3": "^3.1172.0",
     "@aws-sdk/client-sns": "^3.1172.0",
     "@aws-sdk/client-sqs": "^3.1172.0",
     "@aws-sdk/lib-dynamodb": "^3.1172.0",
-    "@aws-sdk/s3-request-presigner": "^3.1172.0"
+    "@aws-sdk/s3-request-presigner": "^3.1172.0",
+    "@sbom-tracker/core": "0.0.0"
   }
 }
