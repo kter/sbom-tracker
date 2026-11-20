@@ -1,0 +1,40 @@
+# Generate a CycloneDX SBOM of this repository and send it to SBOM Tracker.
+# Repository variables (Settings > Secrets and variables > Actions > Variables):
+#   SBOM_CI_ROLE_ARN  - CiRoleArn output of TrackerStack
+#   SBOM_BUCKET       - SbomBucketName output of TrackerStack
+#   SBOM_PROJECT_ID   - project id from the SBOM Tracker UI
+name: sbom
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: bom.json
+          upload-artifact: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.SBOM_CI_ROLE_ARN }}
+          aws-region: ap-northeast-1
+
+      - name: Upload SBOM
+        run: >
+          aws s3 cp bom.json
+          "s3://${{ vars.SBOM_BUCKET }}/sboms/${{ vars.SBOM_PROJECT_ID }}/${{ github.run_id }}-${{ github.run_attempt }}.json"
+          --content-type application/json
