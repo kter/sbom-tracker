@@ -5,3 +5,5 @@ cdk.out/
 .agent-runs/
 packages/web/public/config.json
 .agent-tasks/
+packages/e2e/test-results/
+packages/e2e/playwright-report/
