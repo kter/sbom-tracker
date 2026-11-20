@@ -4,3 +4,4 @@ cdk.out/
 *.tsbuildinfo
 .agent-runs/
 packages/web/public/config.json
+.agent-tasks/
