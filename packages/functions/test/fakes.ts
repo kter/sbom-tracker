@@ -1,5 +1,6 @@
 import type { APIGatewayProxyEventV2, SQSEvent } from "aws-lambda";
 import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
+import { Conflict, NotFound } from "../src/errors.js";
 import type {
   AuditEntry, Finding, Page, PageOptions, Project, ProjectComponent, TrackedPackage, TrackerRepository, Vulnerability,
 } from "../src/repository.js";
@@ -52,6 +53,37 @@ export function memory() {
       if ([...projects.values()].some(({ name, version }) => name === value.name && version === value.version)) return false;
       projects.set(value.id, value);
       return true;
+    },
+    async updateProject(project, update) {
+      const current = projects.get(project.id);
+      if (!current || current.name !== project.name || current.version !== project.version) return false;
+      if ([...projects.values()].some(({ id, name, version }) =>
+        id !== project.id && name === update.name && version === update.version)) {
+        throw new Conflict("A project with this name and version already exists");
+      }
+      projects.set(project.id, { ...current, ...update });
+      return true;
+    },
+    async deleteProject(id, now) {
+      const lease = ingestLeases.get(id);
+      if (lease && lease.expiresAt > now) throw new Conflict("An SBOM is being ingested. Please retry shortly.");
+      let found = projects.delete(id);
+      ingestLeases.delete(id);
+      if (components.get(id)?.size) found = true;
+      components.delete(id);
+      for (const [key, finding] of findings) {
+        if (finding.projectId === id) {
+          findings.delete(key);
+          found = true;
+        }
+      }
+      for (const key of auditTrails.keys()) {
+        if (JSON.parse(key)[0] === id) {
+          auditTrails.delete(key);
+          found = true;
+        }
+      }
+      if (!found) throw new NotFound("Project not found");
     },
     async acquireIngestLease(id, uploadedAt, token, now, expiresAt) {
       const existing = projects.get(id);

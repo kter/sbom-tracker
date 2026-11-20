@@ -74,6 +74,8 @@ export interface TrackerRepository {
   getProject(id: string): Promise<Project | undefined>;
   listProjects(page: PageOptions): Promise<Page<Project>>;
   createProject(project: Project): Promise<boolean>;
+  updateProject(project: Project, update: Pick<Project, "name" | "version">): Promise<boolean>;
+  deleteProject(id: string, now: string): Promise<void>;
   acquireIngestLease(id: string, uploadedAt: string, token: string, now: string, expiresAt: string): Promise<boolean>;
   updateProjectBom(id: string, lastBomAt: string, componentCount: number, token: string): Promise<boolean>;
   releaseIngestLease(id: string, token: string): Promise<void>;

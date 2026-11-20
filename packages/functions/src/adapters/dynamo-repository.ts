@@ -11,7 +11,7 @@ import type {
 } from "@aws-sdk/lib-dynamodb";
 import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import type { FindingKey } from "@sbom-tracker/core";
-import { BadRequest } from "../errors.js";
+import { BadRequest, Conflict, NotFound } from "../errors.js";
 import { allItems, InvalidPageToken } from "../repository.js";
 import type {
   AuditEntry, Finding, FindingState, Page, PageOptions, Project, ProjectComponent,
@@ -33,6 +33,10 @@ const projectPk = (id: string) => `PROJECT#${id}`;
 const purlPk = (purl: string) => `PURL#${purl}`;
 const vulnPk = (id: string) => `VULN#${id}`;
 const meta = (PK: string) => ({ PK, SK: "META" });
+const projectNameKey = (name: string, version: string) =>
+  meta(`PROJECTNAME#${createHash("sha256").update(JSON.stringify([name, version])).digest("hex")}`);
+const currentProjectName = "attribute_exists(PK) AND #name = :oldName AND #version = :oldVersion";
+const projectNameAttributes = { "#name": "name", "#version": "version" };
 const componentKey = (projectId: string, key: string) => ({ PK: projectPk(projectId), SK: `COMP#${key}` });
 const findingPrefix = (purl: string) => `FINDING#${purl}#`;
 const findingKey = (projectId: string, { purl, vulnId }: FindingKey) => ({
@@ -69,6 +73,7 @@ function suppressionCondition(suppressed: boolean) {
 interface Query {
   partition: string;
   index?: boolean;
+  keysOnly?: boolean;
   prefix?: string;
   before?: string;
   state?: FindingState;
@@ -98,11 +103,11 @@ function decodeToken(token: string, { partition, index, prefix, before }: Query)
   return key;
 }
 
-function cancellationCodes(error: unknown): string[] {
+function cancellationReasons(error: unknown) {
   if (!(error instanceof Error) || error.name !== "TransactionCanceledException" ||
       !("CancellationReasons" in error)) return [];
   const reasons = error.CancellationReasons as { Code?: string }[] | undefined;
-  return reasons?.flatMap(({ Code }) => Code && Code !== "None" ? [Code] : []) ?? [];
+  return reasons ?? [];
 }
 
 export function createDynamoRepository(
@@ -115,7 +120,7 @@ export function createDynamoRepository(
   }
 
   async function queryPage(query: Query, { limit = 50, nextToken }: PageOptions): Promise<Page<Item>> {
-    const { partition, index, prefix, before, state, suppressed, newestFirst } = query;
+    const { partition, index, keysOnly, prefix, before, state, suppressed, newestFirst } = query;
     const partitionKey = index ? "GSI1PK" : "PK";
     const input: QueryCommandInput = {
       TableName: tableName,
@@ -125,6 +130,7 @@ export function createDynamoRepository(
       KeyConditionExpression: `${partitionKey} = :partition`,
       ExpressionAttributeValues: { ":partition": partition },
     };
+    if (keysOnly) input.ProjectionExpression = "PK, SK";
     const values = input.ExpressionAttributeValues!;
     if (prefix !== undefined) {
       input.KeyConditionExpression += " AND begins_with(SK, :prefix)";
@@ -169,6 +175,7 @@ export function createDynamoRepository(
 
   async function writeIf(
     command: PutCommand | TransactWriteCommand | UpdateCommand, retryTransactionConflicts = true,
+    onCancellation?: (reasons: { Code?: string }[]) => void,
   ) {
     for (let retry = 0; ; retry++) {
       try {
@@ -176,7 +183,9 @@ export function createDynamoRepository(
         return true;
       } catch (error) {
         if (error instanceof Error && error.name === "ConditionalCheckFailedException") return false;
-        const codes = cancellationCodes(error);
+        const reasons = cancellationReasons(error);
+        if (reasons.length) onCancellation?.(reasons);
+        const codes = reasons.flatMap(({ Code }) => Code && Code !== "None" ? [Code] : []);
         if (codes.length && codes.every((code) =>
           code === "ConditionalCheckFailed" || (!retryTransactionConflicts && code === "TransactionConflict"))) return false;
         if (retry === 3 || !codes.length || !codes.every((code) => code === "TransactionConflict")) throw error;
@@ -194,7 +203,7 @@ export function createDynamoRepository(
         }));
         pending = UnprocessedItems?.[tableName] ?? [];
         if (!pending.length) break;
-        if (attempt === 5) throw new Error("DynamoDB did not process all component writes");
+        if (attempt === 5) throw new Error("DynamoDB did not process all batch writes");
         await sleep(25 * 2 ** attempt);
       }
     }
@@ -209,6 +218,13 @@ export function createDynamoRepository(
     } };
   }
 
+  function projectExists(projectId: string): Transaction[number] {
+    // Guard inserts that do not already update the project's finding count.
+    return { ConditionCheck: {
+      TableName: tableName, Key: meta(projectPk(projectId)), ConditionExpression: "attribute_exists(PK)",
+    } };
+  }
+
   return {
     async getProject(id) {
       const item = await get(meta(projectPk(id)));
@@ -216,11 +232,10 @@ export function createDynamoRepository(
     },
     listProjects: (page) => mappedPage({ partition: "PROJECTS", index: true }, page, projectRecord),
     createProject(project) {
-      const uniqueId = createHash("sha256").update(JSON.stringify([project.name, project.version])).digest("hex");
       // A GSI query cannot enforce uniqueness across concurrent creates.
       return writeIf(new TransactWriteCommand({ TransactItems: [
         { Put: {
-          TableName: tableName, Item: meta(`PROJECTNAME#${uniqueId}`),
+          TableName: tableName, Item: projectNameKey(project.name, project.version),
           ConditionExpression: "attribute_not_exists(PK)",
         } },
         { Put: {
@@ -229,6 +244,67 @@ export function createDynamoRepository(
           ConditionExpression: "attribute_not_exists(PK)",
         } },
       ] }));
+    },
+    updateProject(project, { name, version }) {
+      return writeIf(new TransactWriteCommand({ TransactItems: [
+        { Update: {
+          TableName: tableName, Key: meta(projectPk(project.id)),
+          ConditionExpression: currentProjectName,
+          UpdateExpression: "SET #name = :name, #version = :version, GSI1SK = :sortKey",
+          ExpressionAttributeNames: projectNameAttributes,
+          ExpressionAttributeValues: {
+            ":oldName": project.name, ":oldVersion": project.version, ":name": name, ":version": version,
+            ":sortKey": `${name}#${version}`,
+          },
+        } },
+        { Delete: { TableName: tableName, Key: projectNameKey(project.name, project.version) } },
+        { Put: {
+          TableName: tableName, Item: projectNameKey(name, version), ConditionExpression: "attribute_not_exists(PK)",
+        } },
+      ] }), false, (reasons) => {
+        // DynamoDB reports cancellation reasons in transaction action order.
+        if (reasons[2]?.Code === "ConditionalCheckFailed") {
+          throw new Conflict("A project with this name and version already exists");
+        }
+      });
+    },
+    async deleteProject(id, now) {
+      const partition = projectPk(id);
+      const key = meta(partition);
+      let deletedMeta = false;
+      for (let attempt = 0; ; attempt++) {
+        const item = await get(key);
+        if (!item) break;
+        if (typeof item.ingestLeaseUntil === "string" && item.ingestLeaseUntil > now) {
+          throw new Conflict("An SBOM is being ingested. Please retry shortly.");
+        }
+        if (attempt > 3) throw new Conflict("Project changed concurrently. Please try again.");
+        const { name, version } = projectRecord(item);
+        deletedMeta = await writeIf(new TransactWriteCommand({ TransactItems: [
+          { Delete: {
+            TableName: tableName, Key: key,
+            ConditionExpression: `${currentProjectName} AND (attribute_not_exists(ingestLeaseUntil) OR ingestLeaseUntil <= :now)`,
+            ExpressionAttributeNames: projectNameAttributes,
+            ExpressionAttributeValues: { ":oldName": name, ":oldVersion": version, ":now": now },
+          } },
+          { Delete: { TableName: tableName, Key: projectNameKey(name, version) } },
+        ] }), false);
+        if (deletedMeta) break;
+      }
+
+      // Package and vulnerability items are shared, and the bucket lifecycle expires SBOM objects.
+      // Query only this project's partition, including on a retry after META is gone.
+      let foundItems = false;
+      let nextToken: string | undefined;
+      do {
+        const page = await queryPage({ partition, keysOnly: true }, { limit: 200, nextToken });
+        if (page.items.length) {
+          foundItems = true;
+          await batchWrite(page.items.map(({ PK, SK }) => ({ DeleteRequest: { Key: { PK, SK } } })));
+        }
+        nextToken = page.nextToken;
+      } while (nextToken);
+      if (!deletedMeta && !foundItems) throw new NotFound("Project not found");
     },
     acquireIngestLease(id, uploadedAt, token, now, expiresAt) {
       return writeIf(new UpdateCommand({
@@ -344,6 +420,7 @@ export function createDynamoRepository(
         } });
       }
       if (!suppressed) actions.push(findingCountUpdate(projectId, 1));
+      else if (!previous) actions.push(projectExists(projectId));
       return writeIf(new TransactWriteCommand({ TransactItems: actions }));
     },
     setFindingState(finding, state, updatedAt) {
@@ -414,6 +491,8 @@ export function createDynamoRepository(
       }
       if (finding.state === "open" && finding.analysis.suppressed !== analysis.suppressed) {
         actions.push(findingCountUpdate(finding.projectId, analysis.suppressed ? -1 : 1));
+      } else if (comments.length) {
+        actions.push(projectExists(finding.projectId));
       }
       return writeIf(new TransactWriteCommand({ TransactItems: actions }), false);
     },

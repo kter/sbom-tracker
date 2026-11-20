@@ -32,6 +32,11 @@ function nameFrom(body: Record<string, unknown>) {
   return body.name.trim();
 }
 
+function versionFrom(body: Record<string, unknown>) {
+  if (body.version !== undefined && typeof body.version !== "string") throw new BadRequest("version must be a string");
+  return body.version?.trim();
+}
+
 function resourceId(value: string | undefined) {
   if (!value || Buffer.byteLength(value) > 2040) throw new BadRequest("Invalid resource id");
   return value;
@@ -106,14 +111,21 @@ export const handler = createRouter([
   ["GET", "/ui/projects", async (event) => json(200, await projects.listProjects(pagination(event)))],
   ["POST", "/ui/projects", async (event) => {
     const body = jsonBody(event);
-    const name = nameFrom(body);
-    if (body.version !== undefined && typeof body.version !== "string") throw new BadRequest("version must be a string");
-    const version = body.version?.trim() ?? "";
-    if (Buffer.byteLength(`${name}#${version}`) > 1024) throw new BadRequest("name and version are too long");
-    return json(201, await projects.createProject(name, version));
+    return json(201, await projects.createProject(nameFrom(body), versionFrom(body) ?? ""));
   }],
   ["GET", "/ui/projects/:projectId", async (_event, { projectId }) =>
     json(200, await projects.getProject(resourceId(projectId)))],
+  ["PATCH", "/ui/projects/:projectId", async (event, { projectId }) => {
+    const body = jsonBody(event);
+    const name = body.name === undefined ? undefined : nameFrom(body);
+    const version = versionFrom(body);
+    if (name === undefined && version === undefined) throw new BadRequest("name or version is required");
+    return json(200, await projects.updateProject(resourceId(projectId), { name, version }));
+  }],
+  ["DELETE", "/ui/projects/:projectId", async (_event, { projectId }) => {
+    await projects.deleteProject(resourceId(projectId));
+    return { statusCode: 204 };
+  }],
   ["GET", "/ui/projects/:projectId/components", async (event, { projectId }) =>
     json(200, await projects.listComponents(resourceId(projectId), pagination(event)))],
   ["GET", "/ui/projects/:projectId/findings", async (event, { projectId }) => {

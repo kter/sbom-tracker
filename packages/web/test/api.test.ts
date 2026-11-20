@@ -67,6 +67,24 @@ describe("UI API requests", () => {
     }
   });
 
+  it("PATCHes project changes and accepts a bodyless DELETE response", async () => {
+    const { api, fetcher } = setup();
+    const updated = { id: "project/1", name: "example", version: "", componentCount: 0, openFindingCount: 0 };
+    fetcher.mockResolvedValueOnce(Response.json(updated)).mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await expect(api.updateProject(updated.id, { version: "" })).resolves.toEqual(updated);
+    await expect(api.deleteProject(updated.id)).resolves.toBeUndefined();
+
+    const path = `${base}/ui/projects/project%2F1`;
+    expect(fetcher.mock.calls.map(([url, init]) => [url, init?.method, init?.body])).toEqual([
+      [path, "PATCH", '{"version":""}'], [path, "DELETE", undefined],
+    ]);
+    expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).get("content-type")).toBe("application/json");
+    const deleteHeaders = new Headers(fetcher.mock.calls[1]?.[1]?.headers);
+    expect(deleteHeaders.get("content-type")).toBeNull();
+    expect(deleteHeaders.get("authorization")).toBe(`Bearer ${token}`);
+  });
+
   it("requests portfolio component lists, component details and vulnerability lists", async () => {
     const { api, fetcher } = setup();
     const purl = "pkg:npm/%40example/a@1.0.0?x=a+b#dist";

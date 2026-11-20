@@ -159,7 +159,9 @@ export function createApiClient(
 ) {
   const base = apiUrl.replace(/\/+$/, "");
 
-  async function request<T>(path: string, method: string, signal?: AbortSignal, body?: object): Promise<T> {
+  async function request(path: string, method: "DELETE", signal?: AbortSignal): Promise<void>;
+  async function request<T>(path: string, method: "GET" | "POST" | "PUT" | "PATCH", signal?: AbortSignal, body?: object): Promise<T>;
+  async function request<T>(path: string, method: string, signal?: AbortSignal, body?: object): Promise<T | void> {
     const token = getIdToken();
     if (!token) {
       const message = "Your session has expired. Sign in again.";
@@ -182,6 +184,7 @@ export function createApiClient(
       }
       throw new ApiError(response.status, message);
     }
+    if (method === "DELETE" && response.status === 204) return;
     return await response.json() as T;
   }
 
@@ -196,6 +199,9 @@ export function createApiClient(
       request<Page<Project>>(withQuery("/ui/projects", { ...page }), "GET", signal),
     createProject: (input: ProjectInput) => request<Project>("/ui/projects", "POST", undefined, input),
     getProject: (id: string, signal?: AbortSignal) => request<Project>(projectPath(id), "GET", signal),
+    updateProject: (id: string, input: Partial<ProjectInput>) =>
+      request<Project>(projectPath(id), "PATCH", undefined, input),
+    deleteProject: (id: string) => request(projectPath(id), "DELETE"),
     listProjectComponents: (id: string, page: PageOptions = {}, signal?: AbortSignal) =>
       request<Page<ProjectComponent>>(withQuery(`${projectPath(id)}/components`, { ...page }), "GET", signal),
     listFindings: (id: string, filters: FindingFilters, page: PageOptions = {}, signal?: AbortSignal) =>

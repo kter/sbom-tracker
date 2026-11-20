@@ -1,11 +1,11 @@
-import { useCallback, useState, type KeyboardEvent } from "react";
-import type { Api, Finding, FindingFilters, PageOptions } from "../api";
+import { useCallback, useState, type FormEvent, type KeyboardEvent } from "react";
+import type { Api, Finding, FindingFilters, PageOptions, Project } from "../api";
 import { ciWorkflow } from "../ci";
 import type { Config } from "../config";
-import { usePage, useResource } from "../data";
+import { errorMessage, usePage, useResource } from "../data";
 import { FindingFilterControls, DEFAULT_FINDING_FILTERS, matchesFinding } from "../finding-filters";
 import { FindingTable } from "../FindingTable";
-import { componentHref, Link } from "../router";
+import { componentHref, Link, navigate } from "../router";
 import { CopyButton, DataTable, DateTime, ErrorMessage, PageControls } from "../ui";
 
 function UploadInstructions({ config, projectId }: { config: Config; projectId: string }) {
@@ -78,9 +78,67 @@ type Tab = (typeof tabs)[number]["id"];
 
 export function ProjectPage({ api, projectId, config }: { api: Api; projectId: string; config: Config }) {
   const load = useCallback((signal: AbortSignal) => api.getProject(projectId, signal), [api, projectId]);
-  const { data: project, loading, error, refresh } = useResource(load);
+  const { data: project, setData, loading, error, refresh } = useResource(load);
   const [tab, setTab] = useState<Tab>("findings");
   const [filters, setFilters] = useState(DEFAULT_FINDING_FILTERS);
+  const [editing, setEditing] = useState<Pick<Project, "name" | "version">>();
+  const [confirmation, setConfirmation] = useState<string>();
+  const [pending, setPending] = useState<"save" | "delete">();
+  const [saveError, setSaveError] = useState<string>();
+  const [deleteError, setDeleteError] = useState<string>();
+
+  function closeEdit() {
+    setEditing(undefined);
+    setSaveError(undefined);
+  }
+
+  async function saveProject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editing || pending) return;
+    const fields = new FormData(event.currentTarget);
+    const name = String(fields.get("name") ?? "").trim();
+    const version = String(fields.get("version") ?? "").trim();
+    if (!name) {
+      setSaveError("Name is required.");
+      return;
+    }
+    if (name === editing.name && version === editing.version) {
+      closeEdit();
+      return;
+    }
+
+    setPending("save");
+    setSaveError(undefined);
+    try {
+      const updated = await api.updateProject(projectId, {
+        name: name === editing.name ? undefined : name,
+        version: version === editing.version ? undefined : version,
+      });
+      setData(updated);
+      closeEdit();
+      refresh();
+    } catch (failure) {
+      setSaveError(errorMessage(failure));
+    } finally {
+      setPending(undefined);
+    }
+  }
+
+  async function deleteProject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!project || confirmation !== project.name || pending) return;
+    const pathname = window.location.pathname;
+    setPending("delete");
+    setDeleteError(undefined);
+    try {
+      await api.deleteProject(projectId);
+      if (window.location.pathname === pathname) navigate("/", { replace: true, scroll: true });
+    } catch (failure) {
+      setDeleteError(errorMessage(failure));
+    } finally {
+      setPending(undefined);
+    }
+  }
 
   function navigateTabs(event: KeyboardEvent<HTMLDivElement>) {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -95,8 +153,24 @@ export function ProjectPage({ api, projectId, config }: { api: Api; projectId: s
     <>
       <Link className="back-link" href="/">← Projects</Link>
       <div className="page-heading">
-        <h1>{project?.name ?? "Project"}</h1>
-        {project?.version && <p className="muted">Version {project.version}</p>}
+        {editing ? <>
+          <h1>Edit project</h1>
+          <form className="project-edit" onSubmit={(event) => void saveProject(event)}>
+            <label>Name<input name="name" required defaultValue={editing.name} disabled={!!pending} autoFocus /></label>
+            <label>Version<input name="version" defaultValue={editing.version} disabled={!!pending} /></label>
+            <ErrorMessage message={saveError} />
+            <div className="button-row">
+              <button className="primary" type="submit" disabled={!!pending}>{pending === "save" ? "Saving…" : "Save"}</button>
+              <button type="button" disabled={!!pending} onClick={closeEdit}>Cancel</button>
+            </div>
+          </form>
+        </> : <>
+          <div className="heading-line">
+            <h1>{project?.name ?? "Project"}</h1>
+            {project && <button type="button" disabled={!!pending} onClick={() => setEditing(project)}>Edit</button>}
+          </div>
+          {project?.version && <p className="muted">Version {project.version}</p>}
+        </>}
         {loading && !project && <p className="muted" role="status">Loading project…</p>}
         <ErrorMessage message={error} />
         {error && <button type="button" onClick={refresh}>Retry</button>}
@@ -127,6 +201,28 @@ export function ProjectPage({ api, projectId, config }: { api: Api; projectId: s
                 ? <Findings key={`${filters.state}-${filters.suppressed}`} api={api} projectId={projectId} filters={filters} refreshProject={refresh} />
                 : <Components api={api} projectId={projectId} />}
             </div>
+          </section>
+          <section className="panel form-panel project-danger" aria-labelledby="delete-project-title">
+            <h2 id="delete-project-title">Danger zone</h2>
+            {confirmation === undefined
+              ? <button className="danger" type="button" disabled={!!pending} onClick={() => setConfirmation("")}>Delete project</button>
+              : <form onSubmit={(event) => void deleteProject(event)}>
+                <p>Deleting this project removes its components, findings, and audit history.</p>
+                <label>Type <strong>{project.name}</strong> to confirm
+                  <input value={confirmation} onChange={(event) => setConfirmation(event.currentTarget.value)}
+                    disabled={!!pending} autoComplete="off" autoFocus />
+                </label>
+                <ErrorMessage message={deleteError} />
+                <div className="button-row">
+                  <button className="danger" type="submit" disabled={!!pending || confirmation !== project.name}>
+                    {pending === "delete" ? "Deleting…" : "Delete"}
+                  </button>
+                  <button type="button" disabled={!!pending} onClick={() => {
+                    setConfirmation(undefined);
+                    setDeleteError(undefined);
+                  }}>Cancel</button>
+                </div>
+              </form>}
           </section>
         </>
       )}

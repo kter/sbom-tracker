@@ -72,6 +72,8 @@ button { min-height: 34px; padding: 5px 12px; font-size: .9rem; font-weight: 620
 button:hover:not(:disabled) { background: var(--surface-hover); }
 button.primary { color: var(--on-primary); background: var(--primary); border-color: var(--primary); }
 button.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+button.danger { color: var(--danger); border-color: var(--danger); }
+button.danger:hover:not(:disabled) { background: var(--danger-soft); }
 input:not([type="checkbox"]), select, textarea { min-height: 38px; padding: 7px 10px; }
 input:not([type="checkbox"]), textarea { width: 100%; }
 textarea { display: block; resize: vertical; }
@@ -118,6 +120,11 @@ pre { margin: 0; }
 .form-panel input { display: block; margin-top: 5px; }
 .form-panel label .muted { font-weight: 400; }
 .form-panel .primary { min-height: 38px; }
+.project-edit { display: grid; gap: 12px; width: min(100%, 26rem); }
+.project-edit label { font-size: .9rem; font-weight: 620; }
+.project-edit input { display: block; margin-top: 5px; }
+.project-danger { margin-top: 24px; border-color: var(--danger); }
+.project-danger label { max-width: 26rem; overflow-wrap: anywhere; }
 .error-message { background: var(--danger-soft); color: var(--danger); padding: 8px 11px; border-radius: 6px; overflow-wrap: anywhere; }
 
 .table-scroll { overflow-x: auto; }

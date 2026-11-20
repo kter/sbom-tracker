@@ -4,7 +4,7 @@ import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import { describe, expect, it, vi } from "vitest";
 import { createDynamoRepository } from "../src/adapters/dynamo-repository.js";
 import type { DynamoSend } from "../src/adapters/dynamo-repository.js";
-import { BadRequest } from "../src/errors.js";
+import { BadRequest, Conflict, NotFound } from "../src/errors.js";
 import { InvalidPageToken } from "../src/repository.js";
 import type { Finding } from "../src/repository.js";
 import { project, timestamp } from "./fakes.js";
@@ -18,6 +18,11 @@ const findingKey = { PK: "PROJECT#p1", SK: `FINDING#${purl}#OSV-1` };
 const conditional = Object.assign(new Error("Condition failed"), { name: "ConditionalCheckFailedException" });
 const canceled = Object.assign(new Error("Transaction canceled"), {
   name: "TransactionCanceledException", CancellationReasons: [{ Code: "ConditionalCheckFailed" }, { Code: "None" }],
+});
+const projectKey = { PK: "PROJECT#p1", SK: "META" };
+const projectItem = { ...project(), ...projectKey };
+const guardKey = (name: string, version: string) => ({
+  PK: `PROJECTNAME#${createHash("sha256").update(JSON.stringify([name, version])).digest("hex")}`, SK: "META",
 });
 
 function setup() {
@@ -68,6 +73,122 @@ describe("DynamoRepository", () => {
       ConditionExpression: "ingestLeaseToken = :token",
       UpdateExpression: "REMOVE ingestLeaseToken, ingestLeaseUntil",
     });
+  });
+
+  it("updates project metadata and moves the name guard atomically, recognizing the conflicting action", async () => {
+    const { send, repository } = setup();
+    const update = { name: "another", version: "2" };
+    expect(await repository.updateProject(project(), update)).toBe(true);
+    const [command] = send.mock.calls[0]!;
+    expect(command).toBeInstanceOf(TransactWriteCommand);
+    expect(command.input).toEqual({ TransactItems: [
+      { Update: {
+        TableName: "Tracker", Key: projectKey,
+        ConditionExpression: "attribute_exists(PK) AND #name = :oldName AND #version = :oldVersion",
+        UpdateExpression: "SET #name = :name, #version = :version, GSI1SK = :sortKey",
+        ExpressionAttributeNames: { "#name": "name", "#version": "version" },
+        ExpressionAttributeValues: {
+          ":oldName": "p1", ":oldVersion": "", ":name": "another", ":version": "2", ":sortKey": "another#2",
+        },
+      } },
+      { Delete: { TableName: "Tracker", Key: guardKey("p1", "") } },
+      { Put: {
+        TableName: "Tracker", Item: guardKey("another", "2"), ConditionExpression: "attribute_not_exists(PK)",
+      } },
+    ] });
+
+    send.mockRejectedValueOnce(Object.assign(new Error("Transaction canceled"), {
+      name: "TransactionCanceledException",
+      CancellationReasons: [{ Code: "None" }, { Code: "None" }, { Code: "ConditionalCheckFailed" }],
+    })).mockRejectedValueOnce(canceled);
+    await expect(repository.updateProject(project(), update)).rejects.toBeInstanceOf(Conflict);
+    expect(await repository.updateProject(project(), update)).toBe(false);
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+
+  it("deletes META and the name guard before cleaning all partition pages in batches with retries", async () => {
+    const { send, sleep, repository } = setup();
+    const componentKeys = Array.from({ length: 26 }, (_, index) => ({ PK: projectKey.PK, SK: `COMP#lib${index}` }));
+    const auditKey = { PK: projectKey.PK, SK: `AUDIT#${purl}#OSV-1#${timestamp}#suffix` };
+    const remainingKeys = [findingKey, auditKey];
+    const toDelete = (Key: typeof projectKey) => ({ DeleteRequest: { Key } });
+    const unprocessed = toDelete(componentKeys[2]!);
+    const lastKey = componentKeys.at(-1)!;
+    send.mockResolvedValueOnce({ Item: { ...projectItem, ingestLeaseUntil: timestamp } })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ Items: componentKeys, LastEvaluatedKey: lastKey })
+      .mockResolvedValueOnce({ UnprocessedItems: { Tracker: [unprocessed] } })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ Items: remainingKeys });
+
+    await expect(repository.deleteProject("p1", timestamp)).resolves.toBeUndefined();
+    expect(send.mock.calls.map(([command]) => command.constructor)).toEqual([
+      GetCommand, TransactWriteCommand, QueryCommand, BatchWriteCommand, BatchWriteCommand,
+      BatchWriteCommand, QueryCommand, BatchWriteCommand,
+    ]);
+    expect(send.mock.calls[0]?.[0].input).toEqual({ TableName: "Tracker", Key: projectKey, ConsistentRead: true });
+    expect(send.mock.calls[1]?.[0].input).toEqual({ TransactItems: [
+      { Delete: {
+        TableName: "Tracker", Key: projectKey,
+        ConditionExpression: "attribute_exists(PK) AND #name = :oldName AND #version = :oldVersion AND " +
+          "(attribute_not_exists(ingestLeaseUntil) OR ingestLeaseUntil <= :now)",
+        ExpressionAttributeNames: { "#name": "name", "#version": "version" },
+        ExpressionAttributeValues: { ":oldName": "p1", ":oldVersion": "", ":now": timestamp },
+      } },
+      { Delete: { TableName: "Tracker", Key: guardKey("p1", "") } },
+    ] });
+    expect(send.mock.calls[2]?.[0].input).toMatchObject({
+      ConsistentRead: true, KeyConditionExpression: "PK = :partition", ProjectionExpression: "PK, SK",
+      ExpressionAttributeValues: { ":partition": "PROJECT#p1" },
+    });
+    expect(send.mock.calls[6]?.[0].input).toMatchObject({ ExclusiveStartKey: lastKey });
+    for (const [index, writes] of [
+      [3, componentKeys.slice(0, 25).map(toDelete)], [4, [unprocessed]],
+      [5, [toDelete(lastKey)]], [7, remainingKeys.map(toDelete)],
+    ] as const) {
+      expect(send.mock.calls[index]?.[0].input).toEqual({ RequestItems: { Tracker: writes } });
+    }
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(25);
+  });
+
+  it("rejects deletion if ingest already holds the lease or acquires it before the write", async () => {
+    const { send, repository } = setup();
+    const leased = { Item: { ...projectItem, ingestLeaseUntil: "2026-11-19T00:01:00.000Z" } };
+    send.mockResolvedValueOnce(leased);
+    await expect(repository.deleteProject("p1", timestamp)).rejects.toThrow("retry shortly");
+    expect(send).toHaveBeenCalledTimes(1);
+
+    send.mockClear().mockResolvedValueOnce({ Item: projectItem }).mockRejectedValueOnce(canceled).mockResolvedValueOnce(leased);
+    await expect(repository.deleteProject("p1", timestamp)).rejects.toBeInstanceOf(Conflict);
+    expect(send.mock.calls.map(([command]) => command.constructor)).toEqual([GetCommand, TransactWriteCommand, GetCommand]);
+  });
+
+  it("re-reads the name guard when a rename wins the race with deletion", async () => {
+    const { send, repository } = setup();
+    send.mockResolvedValueOnce({ Item: projectItem }).mockRejectedValueOnce(canceled)
+      .mockResolvedValueOnce({ Item: { ...projectItem, name: "renamed" } });
+
+    await repository.deleteProject("p1", timestamp);
+    expect(send.mock.calls[3]?.[0].input).toMatchObject({ TransactItems: [
+      { Delete: { ExpressionAttributeValues: { ":oldName": "renamed" } } },
+      { Delete: { Key: guardKey("renamed", "") } },
+    ] });
+  });
+
+  it("propagates a batch cleanup failure and removes the remaining items on retry without META", async () => {
+    const { send, repository } = setup();
+    const keys = Array.from({ length: 25 }, (_, index) => ({ PK: projectKey.PK, SK: `COMP#lib${index}` }));
+    const error = new Error("Batch write failed");
+    send.mockResolvedValueOnce({ Item: projectItem }).mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ Items: [...keys, findingKey] }).mockResolvedValueOnce({}).mockRejectedValueOnce(error);
+    await expect(repository.deleteProject("p1", timestamp)).rejects.toBe(error);
+
+    send.mockClear().mockResolvedValueOnce({}).mockResolvedValueOnce({ Items: [findingKey] });
+    await expect(repository.deleteProject("p1", timestamp)).resolves.toBeUndefined();
+    expect(send.mock.calls.map(([command]) => command.constructor)).toEqual([GetCommand, QueryCommand, BatchWriteCommand]);
+    expect(send.mock.calls[2]?.[0].input).toEqual({ RequestItems: { Tracker: [{ DeleteRequest: { Key: findingKey } }] } });
+    await expect(repository.deleteProject("p1", timestamp)).rejects.toBeInstanceOf(NotFound);
   });
 
   it("queries GSI1 and round-trips the DynamoDB pagination key while rejecting malformed or foreign tokens", async () => {
@@ -305,6 +426,7 @@ describe("DynamoRepository", () => {
     expect(await repository.writeAnalysis({ ...recorded, state: "resolved" }, DEFAULT_ANALYSIS, next)).toBe(false);
     expect(send.mock.calls[2]?.[0].input).toMatchObject({ TransactItems: [
       { Update: { ExpressionAttributeValues: { ":state": "resolved" } } }, { Put: { Item: { comment: "Unsuppressed" } } },
+      { ConditionCheck: { Key: projectKey, ConditionExpression: "attribute_exists(PK)" } },
     ] });
 
     send.mockResolvedValueOnce({ Items: trailItems.slice(0, 1), LastEvaluatedKey: { PK: "PROJECT#p1", SK: sortKeys[0] } })

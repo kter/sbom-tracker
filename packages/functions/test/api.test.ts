@@ -1,7 +1,7 @@
 import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRouter, json, jsonBody } from "../src/http/router.js";
-import { finding, http, memory, project, timestamp } from "./fakes.js";
+import { finding, http, project, timestamp } from "./fakes.js";
 
 const aws = vi.hoisted(() => ({ repository: vi.fn() }));
 vi.mock("../src/adapters/dynamo-repository.js", () => ({ createDynamoRepository: aws.repository }));
@@ -25,6 +25,7 @@ const body = (value: unknown) => ({ body: JSON.stringify(value) });
 const findingIdFor = (purl: string, vulnId: string) => Buffer.from(JSON.stringify([purl, vulnId])).toString("base64url");
 
 async function api() {
+  const { memory } = await import("./fakes.js");
   const db = memory();
   aws.repository.mockReturnValue(db.repository);
   const { handler } = await import("../src/handlers/api.js");
@@ -50,6 +51,100 @@ describe("router", () => {
 });
 
 describe("API handler", () => {
+  it("renames a project, supports partial updates, and skips an unchanged normalized name and version", async () => {
+    const { db, handler } = await api();
+    const original = { ...project(), name: "app", version: "1", componentCount: 3 };
+    db.projects.set(original.id, original);
+    const update = vi.spyOn(db.repository, "updateProject");
+    const patch = (data: unknown) => handler(http("PATCH", "/ui/projects/p1", body(data)));
+
+    const renamed = await patch({ name: "  renamed  " });
+    expect(renamed.statusCode).toBe(200);
+    expect(JSON.parse(renamed.body!)).toEqual({ ...original, name: "renamed" });
+    const versionCleared = await patch({ version: "  " });
+    expect(versionCleared.statusCode).toBe(200);
+    expect(JSON.parse(versionCleared.body!)).toEqual({ ...original, name: "renamed", version: "" });
+    update.mockClear();
+    expect(await patch({ name: " renamed ", version: "" })).toEqual(versionCleared);
+    expect(update).not.toHaveBeenCalled();
+    expect(await handler(http("GET", "/ui/projects/p1"))).toEqual(versionCleared);
+    expect(await handler(http("POST", "/ui/projects", body({ name: "app", version: "1" }))))
+      .toMatchObject({ statusCode: 201 });
+  });
+
+  it("rejects invalid updates, missing projects, and duplicate names and versions", async () => {
+    const { db, handler } = await api();
+    db.projects.set("p1", { ...project(), version: "1" });
+    db.projects.set("p2", { ...project("p2"), name: "existing", version: "1" });
+    const patch = (data: unknown) => handler(http("PATCH", "/ui/projects/p1", body(data)));
+    for (const invalid of [{}, { unused: true }, { name: " " }, { name: null }, { version: 1 }, { version: null },
+      { name: "é".repeat(512) }]) {
+      expect(await patch(invalid)).toMatchObject({ statusCode: 400 });
+    }
+    expect(await patch({ name: "existing" })).toMatchObject({
+      statusCode: 409, body: '{"message":"A project with this name and version already exists"}',
+    });
+    expect(await handler(http("PATCH", "/ui/projects/missing", body({ version: "" }))))
+      .toMatchObject({ statusCode: 404, body: '{"message":"Project not found"}' });
+    expect(db.projects.get("p1")).toMatchObject({ name: "p1", version: "1" });
+  });
+
+  it("re-reads a concurrently changed project before retrying a partial update and bounds retries", async () => {
+    const { db, handler } = await api();
+    db.projects.set("p1", project());
+    const update = vi.spyOn(db.repository, "updateProject").mockImplementationOnce(async (current) => {
+      db.projects.set("p1", { ...current, version: "new version" });
+      return false;
+    });
+    const patch = (name: string) => handler(http("PATCH", "/ui/projects/p1", body({ name })));
+    const result = await patch("new name");
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body!)).toMatchObject({ name: "new name", version: "new version" });
+    expect(update).toHaveBeenCalledTimes(2);
+    update.mockClear().mockResolvedValue(false);
+    expect(await patch("another name")).toMatchObject({ statusCode: 409 });
+    expect(update).toHaveBeenCalledTimes(4);
+  });
+
+  it("rejects deletion during ingest and returns an empty 204 after removing the project", async () => {
+    const { db, handler } = await api();
+    db.projects.set("p1", project());
+    const value = finding();
+    db.storeFinding(value);
+    await db.repository.writeComponents("p1", [{ key: value.purl, purl: value.purl, name: "lib", licenses: [] }], []);
+    await db.repository.writeAnalysis(value, value.analysis, { timestamp, commenter: "tester", comments: ["note"] });
+    await db.repository.ensurePackage(value.purl);
+    await db.repository.acquireIngestLease("p1", timestamp, "ingest", timestamp, new Date(Date.now() + 60_000).toISOString());
+    const remove = () => handler(http("DELETE", "/ui/projects/p1"));
+
+    expect(await remove()).toMatchObject({ statusCode: 409, body: expect.stringContaining("retry shortly") });
+    expect(db.projects.has("p1")).toBe(true);
+    await db.repository.releaseIngestLease("p1", "ingest");
+    expect(await remove()).toEqual({ statusCode: 204 });
+    expect(db.projects.has("p1")).toBe(false);
+    expect(db.components.has("p1")).toBe(false);
+    expect(db.findings.size).toBe(0);
+    expect(await db.repository.listAuditTrail("p1", value)).toEqual([]);
+    expect(db.packages.has(value.purl)).toBe(true);
+    expect(await remove()).toMatchObject({ statusCode: 404 });
+  });
+
+  it("returns 500 on failed cleanup and accepts deletion again with only project rows left", async () => {
+    const { db, handler } = await api();
+    db.projects.set("p1", project());
+    db.storeFinding(finding());
+    vi.spyOn(db.repository, "deleteProject").mockImplementationOnce(async (id) => {
+      db.projects.delete(id);
+      throw new Error("Batch cleanup failed");
+    });
+    const remove = () => handler(http("DELETE", "/ui/projects/p1"));
+    expect(await remove()).toMatchObject({ statusCode: 500 });
+    expect(await handler(http("GET", "/ui/projects/p1"))).toMatchObject({ statusCode: 404 });
+    expect(await remove()).toEqual({ statusCode: 204 });
+    expect(db.findings.size).toBe(0);
+    expect(await remove()).toMatchObject({ statusCode: 404 });
+  });
+
   it("validates requests, maps missing resources and conflicts, and hides unexpected errors", async () => {
     const { db, handler } = await api();
     const created = await handler(http("POST", "/ui/projects", body({ name: "app" })));
