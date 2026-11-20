@@ -218,7 +218,8 @@ describe("TrackerStack", () => {
       },
     });
     const webDomain = getAtt(distributionId, "DomainName");
-    const redirectUrls = [{ "Fn::Join": ["", ["https://", webDomain, "/"]] }, "http://localhost:5173/"];
+    const callbackUrls = [{ "Fn::Join": ["", ["https://", webDomain, "/auth/callback/"]] }, "http://localhost:5173/auth/callback/"];
+    const logoutUrls = [{ "Fn::Join": ["", ["https://", webDomain, "/"]] }, "http://localhost:5173/"];
     const userPoolId = template.getResourceId("AWS::Cognito::UserPool", {
       DeletionPolicy: "Delete",
       Properties: {
@@ -236,8 +237,8 @@ describe("TrackerStack", () => {
       GenerateSecret: false,
       AllowedOAuthFlows: ["code"],
       AllowedOAuthScopes: ["openid", "email", "profile"],
-      CallbackURLs: redirectUrls,
-      LogoutURLs: redirectUrls,
+      CallbackURLs: callbackUrls,
+      LogoutURLs: logoutUrls,
     });
     template.hasResourceProperties("AWS::ApiGatewayV2::Api", {
       CorsConfiguration: {
@@ -272,5 +273,45 @@ describe("TrackerStack", () => {
       DistributionPaths: ["/*"],
       SourceObjectKeys: [Match.anyValue(), Match.anyValue()],
     });
+  });
+
+  it("serves the SPA and API on the custom domain when configured", () => {
+    const app = new App({
+      context: {
+        ...testContext,
+        domainName: "app.dev.example.com",
+        hostedZoneId: "Z123",
+        hostedZoneName: "dev.example.com",
+        webCertificateArn: "arn:aws:acm:us-east-1:111111111111:certificate/abc",
+      },
+    });
+    const domainTemplate = Template.fromStack(new TrackerStack(app, "DomainTest", {
+      env: { account: "111111111111", region: "ap-northeast-1" },
+    }));
+    domainTemplate.hasResourceProperties("AWS::CloudFront::Distribution", {
+      DistributionConfig: {
+        Aliases: ["app.dev.example.com"],
+        ViewerCertificate: Match.objectLike({ AcmCertificateArn: "arn:aws:acm:us-east-1:111111111111:certificate/abc" }),
+      },
+    });
+    domainTemplate.hasResourceProperties("AWS::CertificateManager::Certificate", {
+      DomainName: "api.app.dev.example.com",
+      ValidationMethod: "DNS",
+    });
+    domainTemplate.hasResourceProperties("AWS::ApiGatewayV2::DomainName", { DomainName: "api.app.dev.example.com" });
+    domainTemplate.resourceCountIs("AWS::ApiGatewayV2::ApiMapping", 1);
+    domainTemplate.resourceCountIs("AWS::Route53::RecordSet", 3);
+    domainTemplate.hasResourceProperties("AWS::Cognito::UserPoolClient", {
+      CallbackURLs: ["https://app.dev.example.com/auth/callback/", "http://localhost:5173/auth/callback/"],
+      LogoutURLs: ["https://app.dev.example.com/", "http://localhost:5173/"],
+    });
+    domainTemplate.hasResourceProperties("AWS::ApiGatewayV2::Api", {
+      CorsConfiguration: Match.objectLike({ AllowOrigins: ["https://app.dev.example.com", "http://localhost:5173"] }),
+    });
+  });
+
+  it("rejects a partially configured custom domain", () => {
+    const app = new App({ context: { ...testContext, domainName: "app.dev.example.com" } });
+    expect(() => new TrackerStack(app, "PartialDomainTest")).toThrow("Custom domain needs all of the CDK context values");
   });
 });

@@ -4,6 +4,7 @@ import { CfnOutput, Duration, RemovalPolicy, Stack, TimeZone, type StackProps } 
 import * as apigateway from "aws-cdk-lib/aws-apigatewayv2";
 import { HttpLambdaAuthorizer, HttpLambdaResponseType, HttpUserPoolAuthorizer } from "aws-cdk-lib/aws-apigatewayv2-authorizers";
 import { HttpLambdaIntegration } from "aws-cdk-lib/aws-apigatewayv2-integrations";
+import * as acm from "aws-cdk-lib/aws-certificatemanager";
 import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
 import { S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
 import * as cognito from "aws-cdk-lib/aws-cognito";
@@ -12,6 +13,8 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import { SqsEventSource } from "aws-cdk-lib/aws-lambda-event-sources";
 import { NodejsFunction, OutputFormat } from "aws-cdk-lib/aws-lambda-nodejs";
 import * as logs from "aws-cdk-lib/aws-logs";
+import * as route53 from "aws-cdk-lib/aws-route53";
+import { ApiGatewayv2DomainProperties, CloudFrontTarget } from "aws-cdk-lib/aws-route53-targets";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { BucketDeployment, Source } from "aws-cdk-lib/aws-s3-deployment";
 import { SqsDestination } from "aws-cdk-lib/aws-s3-notifications";
@@ -36,6 +39,7 @@ export class TrackerStack extends Stack {
     if (typeof domainPrefix !== "string" || !domainPrefix.trim()) {
       throw new Error("Missing required CDK context 'cognitoDomainPrefix'. Set it with -c cognitoDomainPrefix=<prefix>.");
     }
+    const customDomain = this.readCustomDomain();
 
     const table = new dynamodb.Table(this, "Tracker", {
       partitionKey: { name: "PK", type: dynamodb.AttributeType.STRING },
@@ -137,8 +141,12 @@ export class TrackerStack extends Stack {
         responsePagePath: "/index.html",
       })),
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
+      ...(customDomain && {
+        domainNames: [customDomain.domainName],
+        certificate: acm.Certificate.fromCertificateArn(this, "WebCertificate", customDomain.webCertificateArn),
+      }),
     });
-    const webUrl = `https://${distribution.distributionDomainName}`;
+    const webUrl = `https://${customDomain?.domainName ?? distribution.distributionDomainName}`;
 
     const userPool = new cognito.UserPool(this, "UserPool", {
       selfSignUpEnabled: false,
@@ -147,15 +155,15 @@ export class TrackerStack extends Stack {
       standardAttributes: { email: { required: true } },
       removalPolicy: RemovalPolicy.DESTROY,
     });
-    const spaRedirectUrls = [`${webUrl}/`, `${localhostOrigin}/`];
+    const spaOrigins = [webUrl, localhostOrigin];
     const userPoolClient = userPool.addClient("WebClient", {
       generateSecret: false,
       oAuth: {
         // The SPA sends the PKCE challenge and verifier with the authorization code flow.
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
-        callbackUrls: spaRedirectUrls,
-        logoutUrls: spaRedirectUrls,
+        callbackUrls: spaOrigins.map((origin) => `${origin}/auth/callback/`),
+        logoutUrls: spaOrigins.map((origin) => `${origin}/`),
       },
     });
     const userPoolDomain = userPool.addDomain("Domain", {
@@ -166,7 +174,7 @@ export class TrackerStack extends Stack {
     const httpApi = new apigateway.HttpApi(this, "HttpApi", {
       createDefaultStage: false,
       corsPreflight: {
-        allowOrigins: [webUrl, localhostOrigin],
+        allowOrigins: spaOrigins,
         allowHeaders: ["authorization", "content-type"],
         allowMethods: [
           apigateway.CorsHttpMethod.GET,
@@ -177,7 +185,7 @@ export class TrackerStack extends Stack {
         ],
       },
     });
-    new apigateway.HttpStage(this, "DefaultStage", {
+    const stage = new apigateway.HttpStage(this, "DefaultStage", {
       httpApi,
       autoDeploy: true,
       throttle: { rateLimit: 20, burstLimit: 40 },
@@ -202,7 +210,37 @@ export class TrackerStack extends Stack {
       }),
     });
 
-    const apiUrl = httpApi.apiEndpoint;
+    let apiUrl = httpApi.apiEndpoint;
+    if (customDomain) {
+      const zone = route53.HostedZone.fromHostedZoneAttributes(this, "HostedZone", {
+        hostedZoneId: customDomain.hostedZoneId,
+        zoneName: customDomain.hostedZoneName,
+      });
+      const apiDomainName = `api.${customDomain.domainName}`;
+      const apiDomain = new apigateway.DomainName(this, "ApiDomain", {
+        domainName: apiDomainName,
+        certificate: new acm.Certificate(this, "ApiCertificate", {
+          domainName: apiDomainName,
+          validation: acm.CertificateValidation.fromDns(zone),
+        }),
+      });
+      new apigateway.ApiMapping(this, "ApiMapping", { api: httpApi, domainName: apiDomain, stage });
+      new route53.ARecord(this, "ApiAlias", {
+        zone,
+        recordName: apiDomainName,
+        target: route53.RecordTarget.fromAlias(
+          new ApiGatewayv2DomainProperties(apiDomain.regionalDomainName, apiDomain.regionalHostedZoneId),
+        ),
+      });
+      for (const [id, Record] of [["WebAlias", route53.ARecord], ["WebAliasIpv6", route53.AaaaRecord]] as const) {
+        new Record(this, id, {
+          zone,
+          recordName: customDomain.domainName,
+          target: route53.RecordTarget.fromAlias(new CloudFrontTarget(distribution)),
+        });
+      }
+      apiUrl = `https://${apiDomainName}`;
+    }
     const { userPoolId } = userPool;
     const { userPoolClientId } = userPoolClient;
     const webDist = join(repoRoot, "packages/web/dist");
@@ -232,6 +270,21 @@ export class TrackerStack extends Stack {
     for (const [name, value] of Object.entries(outputs)) {
       new CfnOutput(this, name, { value });
     }
+  }
+
+  /** Optional custom domain: all four context values must be set together. */
+  private readCustomDomain() {
+    const keys = ["domainName", "hostedZoneId", "hostedZoneName", "webCertificateArn"] as const;
+    const entries = keys.map((key) => [key, this.node.tryGetContext(key) as unknown] as const);
+    if (entries.every(([, value]) => value === undefined || value === "")) return undefined;
+    const config = {} as Record<(typeof keys)[number], string>;
+    for (const [key, value] of entries) {
+      if (typeof value !== "string" || !value.trim()) {
+        throw new Error(`Custom domain needs all of the CDK context values: ${keys.join(", ")}.`);
+      }
+      config[key] = value.trim();
+    }
+    return config;
   }
 
   private createQueue(id: string, consumerTimeout: Duration) {

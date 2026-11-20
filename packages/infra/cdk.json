@@ -1,3 +1,10 @@
 {
-  "app": "node --import tsx bin/app.ts"
+  "app": "node --import tsx bin/app.ts",
+  "context": {
+    "cognitoDomainPrefix": "sbom-tracker-dev",
+    "domainName": "sbom-tracker.dev.devtools.site",
+    "hostedZoneId": "Z10172453BI2WPR9N2H36",
+    "hostedZoneName": "dev.devtools.site",
+    "webCertificateArn": "arn:aws:acm:us-east-1:031921999648:certificate/37e77434-4968-4e82-9eb4-fc5c8916fbfb"
+  }
 }
