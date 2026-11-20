@@ -179,6 +179,7 @@ export class TrackerStack extends Stack {
         allowMethods: [
           apigateway.CorsHttpMethod.GET,
           apigateway.CorsHttpMethod.POST,
+          apigateway.CorsHttpMethod.PUT,
           apigateway.CorsHttpMethod.PATCH,
           apigateway.CorsHttpMethod.DELETE,
           apigateway.CorsHttpMethod.OPTIONS,
@@ -196,6 +197,7 @@ export class TrackerStack extends Stack {
     const apiMethods = [
       apigateway.HttpMethod.GET,
       apigateway.HttpMethod.POST,
+      apigateway.HttpMethod.PUT,
       apigateway.HttpMethod.PATCH,
       apigateway.HttpMethod.DELETE,
     ];

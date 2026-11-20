@@ -164,7 +164,7 @@ describe("TrackerStack", () => {
       Properties: { IntegrationUri: getAtt(functionId(10, 512), "Arn") },
     });
     const target = { "Fn::Join": ["", ["integrations/", ref(integrationId)]] };
-    const methods = ["GET", "POST", "PATCH", "DELETE"];
+    const methods = ["GET", "POST", "PUT", "PATCH", "DELETE"];
     template.resourceCountIs("AWS::ApiGatewayV2::Route", methods.length * 2);
     for (const method of methods) {
       template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
@@ -251,7 +251,7 @@ describe("TrackerStack", () => {
       CorsConfiguration: {
         AllowOrigins: [{ "Fn::Join": ["", ["https://", webDomain]] }, "http://localhost:5173"],
         AllowHeaders: ["authorization", "content-type"],
-        AllowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        AllowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
       },
     });
   });
