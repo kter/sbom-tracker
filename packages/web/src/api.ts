@@ -1,3 +1,9 @@
+import type { Analysis, AnalysisJustification, AnalysisResponse, AnalysisState } from "../../core/src/analysis";
+import type { SeverityLevel as Severity } from "../../core/src/severity";
+import { withQuery } from "./query";
+
+export type { Severity };
+
 export interface Page<T> {
   items: T[];
   nextToken?: string;
@@ -32,46 +38,99 @@ export interface ProjectComponent {
   licenses: string[];
 }
 
-export type FindingState = "open" | "suppressed" | "resolved";
+export type FindingState = "open" | "resolved";
 export type FindingFilter = FindingState | "all";
-export type EditableFindingState = "open" | "suppressed";
-export type Severity = "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | "UNKNOWN";
+export type SuppressionFilter = "false" | "all" | "true";
 
-export interface Finding {
+export interface FindingFilters {
+  state: FindingFilter;
+  suppressed: SuppressionFilter;
+}
+
+interface RankedFinding {
+  severity: Severity;
+  cvssScore?: number;
+}
+
+export interface Finding extends RankedFinding {
   findingId: string;
   projectId: string;
   purl: string;
   vulnId: string;
-  severity: Severity;
   summary?: string;
   firstSeenAt: string;
   updatedAt: string;
   state: FindingState;
+  analysis: Analysis;
 }
 
-export interface Vulnerability {
+export interface Vulnerability extends RankedFinding {
   id: string;
   modified: string;
+  published?: string;
   fetchedAt: string;
   summary?: string;
-  severity: Severity;
   aliases: string[];
   cvssVectors: string[];
   references: { type: string; url: string }[];
-  projectIds: string[];
 }
 
-export interface ApiKey {
-  keyId: string;
+export interface PortfolioComponent {
+  purl: string;
+  type: string;
+  namespace?: string;
   name: string;
-  createdAt: string;
-  prefix: string;
+  version?: string;
+  lastCheckedAt?: string;
 }
 
-export interface CreatedApiKey {
-  keyId: string;
-  name: string;
-  key: string;
+export interface ComponentDetail extends Omit<PortfolioComponent, "lastCheckedAt"> {
+  projects: Pick<Project, "id" | "name" | "version">[];
+  vulnerabilities: Pick<Vulnerability, "id" | "severity" | "summary">[];
+}
+
+export interface PortfolioFinding extends Finding {
+  projectName: string;
+  projectVersion: string;
+}
+
+export interface FindingGroup extends RankedFinding {
+  vulnId: string;
+  summary?: string;
+  findingCount: number;
+  projectCount: number;
+  suppressedCount: number;
+}
+
+interface SearchOptions extends PageOptions {
+  q?: string;
+}
+
+export interface PortfolioFindingOptions extends Partial<FindingFilters> {
+  severity?: Severity;
+  analysisState?: AnalysisState;
+  q?: string;
+  offset: number;
+  limit: number;
+}
+
+export interface OffsetPage<T> {
+  items: T[];
+  total: number;
+}
+
+export interface AnalysisUpdate {
+  analysisState?: AnalysisState;
+  analysisJustification?: AnalysisJustification;
+  analysisResponse?: AnalysisResponse;
+  analysisDetails?: string;
+  suppressed?: boolean;
+  comment?: string;
+}
+
+export interface AnalysisResult {
+  finding: Finding;
+  trail: { timestamp: string; commenter: string; comment: string }[];
 }
 
 export class ApiError extends Error {
@@ -88,27 +147,20 @@ export class UnauthorizedError extends ApiError {
   }
 }
 
-function withQuery(path: string, { limit, nextToken }: PageOptions, state?: FindingFilter) {
-  const params = new URLSearchParams();
-  if (limit !== undefined) params.set("limit", String(limit));
-  if (nextToken !== undefined) params.set("nextToken", nextToken);
-  if (state !== undefined) params.set("state", state);
-  const query = params.toString();
-  return query ? `${path}?${query}` : path;
-}
-
 const projectPath = (id: string) => `/ui/projects/${encodeURIComponent(id)}`;
+const analysisPath = (id: string, findingId: string) =>
+  `${projectPath(id)}/findings/${encodeURIComponent(findingId)}/analysis`;
 
 export function createApiClient(
   apiUrl: string,
-  getAccessToken: () => string | undefined,
+  getIdToken: () => string | undefined,
   onUnauthorized: (message: string) => void,
   fetcher: typeof fetch = fetch,
 ) {
   const base = apiUrl.replace(/\/+$/, "");
 
   async function request<T>(path: string, method: string, signal?: AbortSignal, body?: object): Promise<T> {
-    const token = getAccessToken();
+    const token = getIdToken();
     if (!token) {
       const message = "Your session has expired. Sign in again.";
       onUnauthorized(message);
@@ -130,26 +182,37 @@ export function createApiClient(
       }
       throw new ApiError(response.status, message);
     }
-    return (response.status === 204 ? undefined : await response.json()) as T;
+    return await response.json() as T;
+  }
+
+  function listPortfolioFindings(options: PortfolioFindingOptions & { groupBy: "vulnerability" }, signal?: AbortSignal): Promise<OffsetPage<FindingGroup>>;
+  function listPortfolioFindings(options: PortfolioFindingOptions & { groupBy?: undefined }, signal?: AbortSignal): Promise<OffsetPage<PortfolioFinding>>;
+  function listPortfolioFindings(options: PortfolioFindingOptions & { groupBy?: "vulnerability" }, signal?: AbortSignal) {
+    return request<OffsetPage<PortfolioFinding | FindingGroup>>(withQuery("/ui/findings", { ...options }), "GET", signal);
   }
 
   return {
     listProjects: (page: PageOptions = {}, signal?: AbortSignal) =>
-      request<Page<Project>>(withQuery("/ui/projects", page), "GET", signal),
+      request<Page<Project>>(withQuery("/ui/projects", { ...page }), "GET", signal),
     createProject: (input: ProjectInput) => request<Project>("/ui/projects", "POST", undefined, input),
     getProject: (id: string, signal?: AbortSignal) => request<Project>(projectPath(id), "GET", signal),
-    listComponents: (id: string, page: PageOptions = {}, signal?: AbortSignal) =>
-      request<Page<ProjectComponent>>(withQuery(`${projectPath(id)}/components`, page), "GET", signal),
-    listFindings: (id: string, state: FindingFilter, page: PageOptions = {}, signal?: AbortSignal) =>
-      request<Page<Finding>>(withQuery(`${projectPath(id)}/findings`, page, state), "GET", signal),
-    setFindingState: (id: string, findingId: string, state: EditableFindingState) =>
-      request<Finding>(`${projectPath(id)}/findings/${encodeURIComponent(findingId)}`, "PATCH", undefined, { state }),
+    listProjectComponents: (id: string, page: PageOptions = {}, signal?: AbortSignal) =>
+      request<Page<ProjectComponent>>(withQuery(`${projectPath(id)}/components`, { ...page }), "GET", signal),
+    listFindings: (id: string, filters: FindingFilters, page: PageOptions = {}, signal?: AbortSignal) =>
+      request<Page<Finding>>(withQuery(`${projectPath(id)}/findings`, { ...page, ...filters }), "GET", signal),
+    getAnalysis: (id: string, findingId: string, signal?: AbortSignal) =>
+      request<AnalysisResult>(analysisPath(id, findingId), "GET", signal),
+    putAnalysis: (id: string, findingId: string, update: AnalysisUpdate) =>
+      request<AnalysisResult>(analysisPath(id, findingId), "PUT", undefined, update),
+    listComponents: (options: SearchOptions = {}, signal?: AbortSignal) =>
+      request<Page<PortfolioComponent>>(withQuery("/ui/components", { ...options }), "GET", signal),
+    getComponent: (purl: string, signal?: AbortSignal) =>
+      request<ComponentDetail>(withQuery("/ui/component", { purl }), "GET", signal),
+    listVulnerabilities: (options: SearchOptions & { severity?: Severity } = {}, signal?: AbortSignal) =>
+      request<Page<Vulnerability & { affectedProjectCount: number }>>(withQuery("/ui/vulnerabilities", { ...options }), "GET", signal),
+    listPortfolioFindings,
     getVulnerability: (id: string, signal?: AbortSignal) =>
-      request<Vulnerability>(`/ui/vulns/${encodeURIComponent(id)}`, "GET", signal),
-    listApiKeys: (page: PageOptions = {}, signal?: AbortSignal) =>
-      request<Page<ApiKey>>(withQuery("/ui/api-keys", page), "GET", signal),
-    createApiKey: (name: string) => request<CreatedApiKey>("/ui/api-keys", "POST", undefined, { name }),
-    deleteApiKey: (keyId: string) => request<void>(`/ui/api-keys/${encodeURIComponent(keyId)}`, "DELETE"),
+      request<Vulnerability & { projectIds: string[] }>(`/ui/vulns/${encodeURIComponent(id)}`, "GET", signal),
   };
 }
 

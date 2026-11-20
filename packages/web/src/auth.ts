@@ -19,8 +19,9 @@ export function createUserManager(config: Config) {
   });
 }
 
-export function activeAccessToken(user: User | null) {
-  return user && !user.expired ? user.access_token || undefined : undefined;
+export function activeIdToken(user: User | null, now = Date.now()) {
+  // oidc-client-ts keeps the ID token's exp claim in profile.
+  return user?.id_token && user.profile.exp * 1000 > now ? user.id_token : undefined;
 }
 
 export function restorePath(state: unknown, origin: string): string {

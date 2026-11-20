@@ -1,4 +1,5 @@
 import { useSyncExternalStore, type ComponentPropsWithoutRef } from "react";
+import { withQuery } from "./query";
 
 export function matchPath(pattern: string, path: string): Record<string, string> | null {
   const pathname = path.split(/[?#]/, 1)[0];
@@ -38,16 +39,21 @@ export function useRoute() {
   return useSyncExternalStore(subscribe, currentPath);
 }
 
-export function navigate(href: string, { replace = false } = {}) {
+export function navigate(href: string, { replace = false, scroll = !replace }: { replace?: boolean; scroll?: boolean } = {}) {
   if (href === currentPath()) return;
   if (replace) window.history.replaceState(null, "", href);
   else window.history.pushState(null, "", href);
   window.dispatchEvent(new PopStateEvent("popstate"));
-  if (!replace) window.scrollTo(0, 0);
+  if (scroll) window.scrollTo(0, 0);
+}
+
+export function updateRouteQuery(changes: Parameters<typeof withQuery>[1], { replace = false } = {}) {
+  navigate(withQuery(currentPath(), changes), { replace, scroll: false });
 }
 
 export const projectHref = (id: string) => `/projects/${encodeURIComponent(id)}`;
 export const vulnerabilityHref = (id: string) => `/vulns/${encodeURIComponent(id)}`;
+export const componentHref = (purl: string) => withQuery("/components/view", { purl });
 
 export function Link({ href, onClick, target, download, ...props }: ComponentPropsWithoutRef<"a"> & { href: string }) {
   return (

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InMemoryWebStorage, User } from "oidc-client-ts";
-import { activeAccessToken, createUserManager, logoutUrl, restorePath } from "../src/auth";
+import { activeIdToken, createUserManager, logoutUrl, restorePath } from "../src/auth";
 
 const origin = "http://localhost:5173";
 
@@ -16,6 +16,7 @@ describe("createUserManager", () => {
       userPoolId: "ap-northeast-1_Example123",
       userPoolClientId: "client123",
       cognitoDomain: "https://tracker.auth.ap-northeast-1.amazoncognito.com",
+      sbomBucket: "example-sboms",
     });
     const settings = manager.settings;
     expect(settings).toMatchObject({
@@ -50,25 +51,32 @@ describe("restorePath", () => {
     expect(restorePath("/projects/a%2Fb?state=open#findings", origin)).toBe("/projects/a%2Fb?state=open#findings");
   });
 
-  it.each([undefined, { path: "/api-keys" }, "https://elsewhere.test", "//elsewhere.test", "/\\elsewhere.test", "/%2e//elsewhere.test", "/\t/[::", "/auth/callback/?code=old"])
+  it.each([undefined, { path: "/audit" }, "https://elsewhere.test", "//elsewhere.test", "/\\elsewhere.test", "/%2e//elsewhere.test", "/\t/[::", "/auth/callback/?code=old"])
     ("falls back to the root for unusable state %j", (state) => {
       expect(restorePath(state, origin)).toBe("/");
     });
 });
 
-describe("activeAccessToken", () => {
-  it("uses the access token and rejects expired sessions", () => {
-    const issuedAt = Math.floor(Date.now() / 1000);
-    const user = new User({
-      access_token: "sample-access",
-      id_token: "sample-id",
-      token_type: "Bearer",
-      profile: { sub: "user", iss: "https://issuer.example.test", aud: "client", exp: issuedAt + 60, iat: issuedAt },
-      expires_at: issuedAt + 60,
-    });
-    expect(activeAccessToken(user)).toBe("sample-access");
-    user.expires_at = 1;
-    expect(activeAccessToken(user)).toBeUndefined();
-    expect(activeAccessToken(null)).toBeUndefined();
+describe("activeIdToken", () => {
+  const now = 1_790_000_000_000;
+  const issuedAt = now / 1000;
+  const user = new User({
+    access_token: "sample-access",
+    id_token: "sample-id",
+    token_type: "Bearer",
+    profile: { sub: "user", iss: "https://issuer.example.test", aud: "client", exp: issuedAt + 60, iat: issuedAt },
+    expires_at: issuedAt + 120,
+  });
+
+  it("selects the ID token using its own expiration", () => {
+    expect(activeIdToken(user, now)).toBe("sample-id");
+    expect(activeIdToken(new User({ ...user, expires_at: issuedAt - 1 }), now)).toBe("sample-id");
+    expect(activeIdToken(user, now + 60_000)).toBeUndefined();
+  });
+
+  it("rejects missing ID tokens even when the access token is present", () => {
+    expect(activeIdToken(new User({ ...user, id_token: undefined }), now)).toBeUndefined();
+    expect(activeIdToken(new User({ ...user, id_token: "" }), now)).toBeUndefined();
+    expect(activeIdToken(null, now)).toBeUndefined();
   });
 });

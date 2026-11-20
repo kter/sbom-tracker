@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { User, UserManager } from "oidc-client-ts";
 import { createApiClient } from "./api";
-import { activeAccessToken, logoutUrl } from "./auth";
+import { activeIdToken, logoutUrl } from "./auth";
 import type { Config } from "./config";
-import { ApiKeysPage } from "./pages/ApiKeysPage";
+import { AuditPage } from "./pages/AuditPage";
+import { ComponentPage, ComponentsPage } from "./pages/ComponentsPage";
 import { ProjectPage } from "./pages/ProjectPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
+import { VulnerabilitiesPage } from "./pages/VulnerabilitiesPage";
 import { VulnerabilityPage } from "./pages/VulnerabilityPage";
+import { readQuery } from "./query";
 import { Link, matchPath, useRoute } from "./router";
 import { ErrorMessage } from "./ui";
 
@@ -93,13 +96,17 @@ export function App({ config, manager, initialUser, initialMessage }: {
 
   useEffect(() => {
     if (!user) return;
-    const unsubscribe = manager.events.addAccessTokenExpired(() => expire());
-    if (!activeAccessToken(user)) expire();
-    return unsubscribe;
-  }, [expire, manager, user]);
+    const now = Date.now();
+    if (!activeIdToken(user, now)) {
+      expire();
+      return;
+    }
+    const timer = window.setTimeout(() => expire(), user.profile.exp * 1000 - now);
+    return () => window.clearTimeout(timer);
+  }, [expire, user]);
 
   const api = useMemo(() => createApiClient(config.apiUrl, () => (
-    removing.current ? undefined : activeAccessToken(user)
+    removing.current ? undefined : activeIdToken(user)
   ), expire), [config.apiUrl, expire, user]);
 
   async function signOut() {
@@ -122,8 +129,12 @@ export function App({ config, manager, initialUser, initialMessage }: {
 
   const projects = matchPath("/", path);
   const projectId = matchPath("/projects/:projectId", path)?.projectId;
+  const components = matchPath("/components", path);
+  const component = matchPath("/components/view", path);
+  const purl = component ? readQuery(path).get("purl") ?? "" : "";
+  const vulnerabilities = matchPath("/vulnerabilities", path);
   const vulnId = matchPath("/vulns/:vulnId", path)?.vulnId;
-  const apiKeys = matchPath("/api-keys", path);
+  const audit = matchPath("/audit", path);
 
   return (
     <>
@@ -131,8 +142,10 @@ export function App({ config, manager, initialUser, initialMessage }: {
         <div className="topbar-inner">
           <Link className="brand" href="/"><Brand /></Link>
           <nav aria-label="Main navigation">
-            <Link href="/" className={projects || projectId || vulnId ? "nav-active" : undefined} aria-current={projects ? "page" : undefined}>Projects</Link>
-            <Link href="/api-keys" className={apiKeys ? "nav-active" : undefined} aria-current={apiKeys ? "page" : undefined}>API keys</Link>
+            <Link href="/" className={projects || projectId ? "nav-active" : undefined} aria-current={projects ? "page" : undefined}>Projects</Link>
+            <Link href="/components" className={components || component ? "nav-active" : undefined} aria-current={components ? "page" : undefined}>Components</Link>
+            <Link href="/vulnerabilities" className={vulnerabilities || vulnId ? "nav-active" : undefined} aria-current={vulnerabilities ? "page" : undefined}>Vulnerabilities</Link>
+            <Link href="/audit" className={audit ? "nav-active" : undefined} aria-current={audit ? "page" : undefined}>Audit</Link>
           </nav>
           <div className="account">
             <span className="account-email" title={user.profile.email}>{user.profile.email ?? "Signed in"}</span>
@@ -143,9 +156,12 @@ export function App({ config, manager, initialUser, initialMessage }: {
       <main className="workspace" id="main-content">
         <ErrorMessage message={message} />
         {projects ? <ProjectsPage api={api} />
-          : projectId ? <ProjectPage key={projectId} api={api} projectId={projectId} apiUrl={config.apiUrl} />
+          : projectId ? <ProjectPage key={projectId} api={api} projectId={projectId} config={config} />
+          : components ? <ComponentsPage api={api} path={path} />
+          : component ? <ComponentPage key={purl} api={api} purl={purl} />
+          : vulnerabilities ? <VulnerabilitiesPage api={api} path={path} />
           : vulnId ? <VulnerabilityPage key={vulnId} api={api} vulnId={vulnId} />
-          : apiKeys ? <ApiKeysPage api={api} />
+          : audit ? <AuditPage api={api} path={path} />
           : <><h1>Page not found</h1><Link href="/">Back to projects</Link></>}
       </main>
     </>

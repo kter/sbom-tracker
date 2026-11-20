@@ -7,6 +7,7 @@ const config = {
   userPoolId: "ap-northeast-1_Example123",
   userPoolClientId: "client123",
   cognitoDomain: "https://tracker.auth.ap-northeast-1.amazoncognito.com",
+  sbomBucket: "example-sboms",
 };
 
 describe("parseConfig", () => {
@@ -20,6 +21,16 @@ describe("parseConfig", () => {
     expect(() => parseConfig({ ...config, [key]: "  " })).toThrow(key);
     expect(() => parseConfig({ ...config, [key]: undefined })).toThrow(key);
     expect(() => parseConfig({ ...config, [key]: 123 })).toThrow(key);
+  });
+
+  it("accepts a bucket and an optional IAM role ARN", () => {
+    const ciRoleArn = "arn:aws:iam::123456789012:role/github";
+    expect(parseConfig({ ...config, sbomBucket: "  example-sboms ", ciRoleArn })).toEqual({ ...config, ciRoleArn });
+    expect(parseConfig(config)).not.toHaveProperty("ciRoleArn");
+  });
+
+  it.each(["https://example.test/role", "arn:aws:s3:::bucket", "", " ", 123, null])("rejects invalid ciRoleArn %j", (ciRoleArn) => {
+    expect(() => parseConfig({ ...config, ciRoleArn })).toThrow("ciRoleArn");
   });
 
   it.each([[null], [[]], ["config"]])("rejects non-object config %j", (value) => {

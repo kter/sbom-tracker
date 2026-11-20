@@ -9,19 +9,23 @@ CycloneDX の SBOM を受け取り、含まれるパッケージの脆弱性を 
 
 ## できること
 
-- プロジェクトを作り、CI から CycloneDX JSON（1.2〜1.7）をアップロードする
-- アップロードされた SBOM のコンポーネントを OSV.dev に照会し、脆弱性を Finding として記録する
+- プロジェクトを作り、GitHub Actions から CycloneDX JSON（1.2〜1.7）を送る
+- SBOM のコンポーネントを OSV.dev に照会し、脆弱性を Finding として記録する。重大度と CVSS v3.x の基本スコアも付ける
 - 毎日 03:00（JST）に全パッケージを照会し直し、新しく見つかった脆弱性をメールで通知する
-- UI で Finding を確認し、対応不要なものを抑制（suppress）する
+- 本家と同じ三つの画面で、ポートフォリオ全体を見渡す
+  - Components: 全プロジェクトのパッケージを検索し、使っているプロジェクトと脆弱性を見る
+  - Vulnerabilities: 取り込んだ脆弱性を重大度や ID で探す
+  - Audit: 全プロジェクトの Finding を絞り込み、脆弱性ごとにもまとめる
+- Finding ごとに分析（状態、正当化、対応、詳細、抑制）とコメントを残す。変更は監査履歴として記録される
 
-CycloneDX XML、SPDX、ポリシー評価、ライセンス違反の検知、VEX には対応していない。
+CycloneDX XML、SPDX、ポリシー評価、ライセンス違反の検知、VEX、CVSS v4 のスコアには対応していない。
 
 ## 構成
 
 | パス | 中身 |
 |---|---|
 | `packages/core` | AWS に依存しないロジック。SBOM の解析、purl の正規化、OSV クライアント、差分計算 |
-| `packages/functions` | Lambda ハンドラー（API、API キーのオーソライザー、取り込み、解析、再スキャン）と DynamoDB アダプター |
+| `packages/functions` | Lambda ハンドラー（API、取り込み、解析、再スキャン）と DynamoDB アダプター |
 | `packages/infra` | AWS CDK のスタック。デプロイには cdkd を使う |
 | `packages/web` | React の SPA。Cognito でログインする |
 | `scripts/deploy.sh` | UI をビルドしてから cdkd でデプロイするスクリプト |
@@ -41,16 +45,11 @@ UI をローカルで動かすときは、デプロイ済みの値を `packages/
 
 ## CI から SBOM を送る
 
-1. UI の「API keys」でキーを発行する。キーは発行時に一度だけ表示される
-2. UI でプロジェクトを作る
-3. CI で SBOM を作り（syft や cdxgen など）、次のように送る。プロジェクトの画面の「Upload from CI」に、プロジェクト ID を埋めた同じコマンドが出る
+GitHub Actions が OIDC で IAM ロールを引き受け、SBOM を S3 に直接置く。API キーのような秘密情報は要らない。引き受けられるのは `kter` 配下のリポジトリで、権限は SBOM バケットの `sboms/` 以下への書き込みだけだ。
 
-```bash
-URL=$(curl -fsS -X POST -H "x-api-key: $SBOM_API_KEY" \
-  "https://api.sbom-tracker.dev.devtools.site/v1/projects/<projectId>/bom-uploads" | jq -r -e '.url') &&
-curl -fsS -X PUT -H 'content-type: application/json' --data-binary @bom.json "$URL"
-```
+1. UI でプロジェクトを作る
+2. プロジェクト画面の「CI upload」に出るワークフローを、対象リポジトリの `.github/workflows/` に置く。ロール ARN、バケット名、プロジェクト ID は埋め込まれた状態で表示される
 
-アップロードが終わると、S3 のイベント通知から取り込みと照合が自動で始まる。結果は数秒から数十秒で UI に出る。
+置いた SBOM は S3 のイベント通知から自動で取り込まれ、数秒から数十秒で UI に結果が出る。このリポジトリ自身も [.github/workflows/sbom.yml](.github/workflows/sbom.yml) で SBOM を送っている。こちらは値を直接書かず、リポジトリの Variables（`SBOM_CI_ROLE_ARN`、`SBOM_BUCKET`、`SBOM_PROJECT_ID`）から読む。
 
-API キーは全プロジェクトに対して有効で、プロジェクトごとに権限を分ける仕組みはない。削除したキーも、オーソライザーのキャッシュが切れるまでの最大 5 分は通る。
+ロールはどのプロジェクト ID にも SBOM を置けるので、`kter` のリポジトリ同士なら他のプロジェクトにも書き込める。少人数で使う前提の割り切りだ。

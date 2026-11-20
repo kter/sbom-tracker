@@ -4,6 +4,8 @@ export interface Config {
   userPoolId: string;
   userPoolClientId: string;
   cognitoDomain: string;
+  sbomBucket: string;
+  ciRoleArn?: string;
 }
 
 function field(config: Record<string, unknown>, name: keyof Config): string {
@@ -41,12 +43,17 @@ export function parseConfig(value: unknown): Config {
   const region = field(config, "region");
   const userPoolId = field(config, "userPoolId");
   const userPoolClientId = field(config, "userPoolClientId");
+  const sbomBucket = field(config, "sbomBucket");
+  const ciRoleArn = config.ciRoleArn === undefined ? undefined : field(config, "ciRoleArn");
   if (!/^[a-z]{2,}(?:-[a-z]+)+-\d+$/.test(region)) throw new Error("config.json has an invalid region.");
   if (!userPoolId.startsWith(`${region}_`) || !/^[\w-]+_[A-Za-z0-9]+$/.test(userPoolId)) {
     throw new Error("config.json has an invalid userPoolId for this region.");
   }
   if (!/^[\w+]+$/.test(userPoolClientId)) throw new Error("config.json has an invalid userPoolClientId.");
-  return { apiUrl, cognitoDomain, region, userPoolId, userPoolClientId };
+  if (ciRoleArn !== undefined && !ciRoleArn.startsWith("arn:aws:iam::")) {
+    throw new Error("config.json has an invalid ciRoleArn.");
+  }
+  return { apiUrl, cognitoDomain, region, userPoolId, userPoolClientId, sbomBucket, ...(ciRoleArn !== undefined && { ciRoleArn }) };
 }
 
 export async function loadConfig(fetcher: typeof fetch = fetch): Promise<Config> {

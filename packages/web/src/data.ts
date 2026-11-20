@@ -26,7 +26,7 @@ export function useResource<T>(load: (signal: AbortSignal) => Promise<T>) {
     return () => controller.abort();
   }, [load, revision]);
 
-  return { data, loading, error, refresh };
+  return { data, setData, loading, error, refresh };
 }
 
 export function usePage<T>(load: (options: PageOptions, signal: AbortSignal) => Promise<Page<T>>, key: keyof T) {

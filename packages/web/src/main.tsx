@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import type { User } from "oidc-client-ts";
 import { App, StartScreen } from "./App";
-import { activeAccessToken, callbackPath, createUserManager, restorePath } from "./auth";
+import { activeIdToken, callbackPath, createUserManager, restorePath } from "./auth";
 import { loadConfig, type Config } from "./config";
 import { navigate } from "./router";
 import "./styles.css";
@@ -39,7 +39,7 @@ async function start() {
     } else {
       user = await manager.getUser();
     }
-    if (user && !activeAccessToken(user)) {
+    if (user && !activeIdToken(user)) {
       user = null;
       await manager.removeUser();
       authMessage = "Your session has expired. Sign in again.";

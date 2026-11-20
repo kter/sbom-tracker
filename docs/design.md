@@ -7,27 +7,26 @@ Dependency-Track の主要機能を、AWS 上で「使っていないときの�
 - 言語: TypeScript（Node.js 22 の Lambda）
 - IaC: AWS CDK（TypeScript）。デプロイは CloudFormation を通さない [cdkd](https://github.com/go-to-k/cdkd)（`@cdkd/cli`）で行う。cdkd は開発・検証向けで本番は非推奨なので、本番に出す段階で `cdk deploy` へ戻すか `cdkd export` で CloudFormation に引き渡す
 - CDK のコードは cdkd 向けに曲げず、通常の L2 コンストラクトで書く（S3 イベント通知は `addEventNotification`、UI の配置は `BucketDeployment`）。cdkd でデプロイできない箇所が出たら、コードは変えずに `cdk deploy` に切り替える
-- 利用者: 自分と少人数チーム。Cognito に数名登録し、CI からは API キーで呼ぶ
+- 利用者: 自分と少人数チーム。Cognito に数名登録する。CI は GitHub Actions の OIDC で IAM ロールを引き受け、SBOM を S3 に直接置く（API キーは持たない）
 - 待機中に課金されるサービスは使わない: NAT Gateway、ALB、RDS、Secrets Manager、KMS のカスタマー管理キー、VPC 内 Lambda
 - 残る固定費はストレージ（S3、DynamoDB）と、独自ドメインを使う場合の Route 53 のみ
 
-## MVP の範囲
+## 範囲
 
 1. プロジェクトの作成と、CycloneDX SBOM（JSON）のアップロード
 2. コンポーネントの一覧と、OSV.dev による脆弱性の照合
 3. 日次の再スキャンと、新しい脆弱性が見つかったときの通知
-4. 脆弱性を閲覧する簡易 UI
+4. 本家と同じ三つのポートフォリオ画面: Components、Vulnerabilities、Vulnerability Audit（Finding ごとの分析と監査履歴）
+5. CVSS v3.x の基本スコアの計算
 
-後回し: CycloneDX XML、SPDX、ポリシー評価、ライセンス違反、VEX、監査トレイル、SSO。
+後回し: CycloneDX XML、SPDX、ポリシー評価、ライセンス違反、VEX、CVSS v4 のスコア、EPSS、KEV、SSO。CI から Finding を読む API も持たない（結果はメールと UI で確認する）。
 
 ## 構成
 
 ```
-CI ──(API key)──> API Gateway HTTP API ──> Lambda (api)
-                         │                     │
-UI (S3+CloudFront) ─(Cognito JWT)─┘            ├── DynamoDB (single table)
-                                               └── S3 presigned URL 発行
-CI ──PUT──> S3 (sboms/{projectId}/{uploadId}.json) ──event notification──> SQS (ingest) ──> Lambda (ingest) ──> SQS (analyze) ──> Lambda (analyze) ──> OSV.dev
+UI (S3+CloudFront) ──(Cognito ID token)──> API Gateway HTTP API ──> Lambda (api) ──> DynamoDB (single table)
+GitHub Actions ──OIDC──> IAM role (s3:PutObject on sboms/*)
+GitHub Actions ──PutObject──> S3 (sboms/{projectId}/{uploadId}.json) ──event notification──> SQS (ingest) ──> Lambda (ingest) ──> SQS (analyze) ──> Lambda (analyze) ──> OSV.dev
 EventBridge Scheduler (daily) ──> Lambda (rescan-dispatch) ──> SQS (analyze)
 Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は MVP では扱わない）
 ```
@@ -51,13 +50,13 @@ Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は
 | ProjectComponent | `PROJECT#{projectId}` | `COMP#{purl}` | `PURL#{purl}` | `PROJECT#{projectId}` |
 | Finding | `PROJECT#{projectId}` | `FINDING#{purl}#{vulnId}` | `VULN#{vulnId}` | `PROJECT#{projectId}` |
 | Package（全プロジェクトで一意な purl） | `PURL#{purl}` | `META` | `PURLS` | `{lastCheckedAt}` |
-| Vulnerability（OSV のキャッシュ） | `VULN#{vulnId}` | `META` | — | — |
-| ApiKey | `APIKEY#{sha256(key)}` | `META` | `APIKEYS` | `{createdAt}` |
-
+| Vulnerability（OSV のキャッシュ） | `VULN#{vulnId}` | `META` | `VULNS` | `{published または modified}#{vulnId}` |
+| AuditEntry（分析の監査履歴） | `PROJECT#{projectId}` | `AUDIT#{purl}#{vulnId}#{時刻}#{乱数}` | — | — |
 | ProjectName（名前と版の一意性を守る番兵） | `PROJECTNAME#{sha256(name,version)}` | `META` | — | — |
 
-- Finding の状態は `open` / `resolved`（SBOM からコンポーネントが消えた、または OSV が報告しなくなった） / `suppressed`（手動）。`resolved` はシステムだけが付け外しし、API からの変更は 409 で拒む
-- コンポーネントが消えると `suppressed` の Finding も `resolved` になる。コンポーネントが戻ると `open` で再開し、通知も飛ぶ（抑制は引き継がない）
+- Finding の状態は `open` / `resolved`（SBOM からコンポーネントが消えた、または OSV が報告しなくなった）の二つで、システムだけが付け外しする
+- 分析は本家と同じ五項目（状態、正当化、対応、詳細、抑制）を Finding のアイテムに持つ。`resolved` から `open` に戻っても分析は引き継がれる。値を変えると本家の `AnalysisCommentFormatter` と同じ文言の履歴が AuditEntry に積まれ、記録者はログインユーザーのメールアドレス（ID トークンの `email`）になる
+- Project の `openFindingCount` は、`open` で抑制していない Finding の数。抑制した Finding は通知しない
 - SBOM の取り込みは、Project の `ingestLeaseToken` / `ingestLeaseUntil` でプロジェクト単位に排他する。S3 の `eventTime` が `lastBomAt` より古い SBOM は取り込まない
 - 通知は Finding の `pendingNotification` トークンで少なくとも一度の送信を保証する。SNS への送信が失敗したら、元の SQS メッセージを失敗扱いにして再試行させる
 - SQS の二つのキューには DLQ（`maxReceiveCount`）を付け、可視性タイムアウトを Lambda のタイムアウト以上にする。解析できないメッセージはここに落ちる
@@ -69,22 +68,18 @@ Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は
 - `POST https://api.osv.dev/v1/querybatch` に purl を最大 1000 件ずつ送り、脆弱性 ID を得る
 - 詳細は `GET https://api.osv.dev/v1/vulns/{id}` で取り、`modified` が変わったときだけ更新する
 - バージョンを持たない purl は照合しない
-- 重大度は OSV の `database_specific.severity`（GHSA）を優先し、なければ `severity[]` の CVSS ベクトルを保存して `UNKNOWN` とする
+- 重大度は OSV の `database_specific.severity`（GHSA）を優先する。なければ CVSS v3.x のベクトルから基本スコアを計算して重大度を決め、どちらもなければ `UNKNOWN` とする。スコアは Finding にも写し、並べ替えに使う
 
-## API（MVP）
+## API
 
-CI 向け（`x-api-key` ヘッダー、Lambda オーソライザー）:
-
-- `POST /v1/projects/{projectId}/bom-uploads` → `uploadId` と S3 の署名付き PUT URL を返す。PUT が終わればイベント通知で取り込みが始まる
-- `GET /v1/projects/{projectId}/findings`
-
-UI 向け（Cognito JWT オーソライザー）:
+すべて UI 向けで、Cognito の JWT オーソライザーを通る。ルートは GET / POST / PUT / PATCH / DELETE を明示する（`ANY` は OPTIONS にも一致し、CORS のプリフライトをオーソライザーが弾くため）。
 
 - `GET/POST /ui/projects`、`GET /ui/projects/{projectId}`
-- `GET /ui/projects/{projectId}/components`、`GET /ui/projects/{projectId}/findings`
-- `PATCH /ui/projects/{projectId}/findings/{findingId}`（suppress）
-- `GET /ui/vulns/{vulnId}`（影響を受けるプロジェクト一覧付き）
-- `POST /ui/api-keys`、`GET /ui/api-keys`、`DELETE /ui/api-keys/{keyId}`
+- `GET /ui/projects/{projectId}/components`、`GET /ui/projects/{projectId}/findings`（`state`、`suppressed`）
+- `GET/PUT /ui/projects/{projectId}/findings/{findingId}/analysis`
+- `GET /ui/components`（`q`）、`GET /ui/component?purl=`
+- `GET /ui/vulnerabilities`（`q`、`severity`）、`GET /ui/vulns/{vulnId}`
+- `GET /ui/findings`（ポートフォリオ全体。`state`、`suppressed`、`severity`、`analysisState`、`q`、`groupBy=vulnerability`、`offset`、`limit`）。全プロジェクトの Finding を Lambda の中で集めて絞り込む。規模が大きくなったら Finding 用の GSI を足す
 
 ## 実装の順序
 

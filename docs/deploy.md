@@ -42,8 +42,10 @@ NOTIFY_EMAIL=<通知先のメールアドレス> npm run deploy
 | `domainName` | `sbom-tracker.dev.devtools.site` | UI のドメイン。API は `api.` を前に付けたもの |
 | `hostedZoneId` / `hostedZoneName` | `dev.devtools.site` のゾーン | DNS レコードと、API 用証明書の DNS 検証に使う |
 | `webCertificateArn` | `*.dev.devtools.site` の証明書（us-east-1） | CloudFront 用。dev の他のアプリと共用 |
+| `githubOidcProviderArn` | アカウントにある GitHub の OIDC プロバイダー | CI 用ロールの信頼先。プロバイダーは作らず、既存のものを使う |
+| `githubSubjectPattern` | `repo:kter/*` | ロールを引き受けられる GitHub のリポジトリ |
 
-ドメインの 4 つの値は、全部そろえるか、全部外すかのどちらかにする。全部外すと、CloudFront と API Gateway の既定のドメインで動く。
+ドメインの 4 つの値は、全部そろえるか、全部外すかのどちらかにする。全部外すと、CloudFront と API Gateway の既定のドメインで動く。 GitHub の 2 つの値も同じで、全部外すと CI 用のロールを作らない。ロールの ARN はデプロイの出力（`TrackerStack.CiRoleArn`）にある。
 
 ### cdkd で困ったとき
 
