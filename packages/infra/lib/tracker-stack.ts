@@ -191,9 +191,17 @@ export class TrackerStack extends Stack {
       throttle: { rateLimit: 20, burstLimit: 40 },
     });
     const apiIntegration = new HttpLambdaIntegration("ApiIntegration", apiHandler);
+    // Explicit methods instead of ANY: an ANY route also matches OPTIONS, so the authorizer would
+    // reject CORS preflight requests. Without an OPTIONS route, API Gateway answers preflight itself.
+    const apiMethods = [
+      apigateway.HttpMethod.GET,
+      apigateway.HttpMethod.POST,
+      apigateway.HttpMethod.PATCH,
+      apigateway.HttpMethod.DELETE,
+    ];
     httpApi.addRoutes({
       path: "/v1/{proxy+}",
-      methods: [apigateway.HttpMethod.ANY],
+      methods: apiMethods,
       integration: apiIntegration,
       authorizer: new HttpLambdaAuthorizer("ApiKeyAuthorizer", authorizerHandler, {
         responseTypes: [HttpLambdaResponseType.SIMPLE],
@@ -203,7 +211,7 @@ export class TrackerStack extends Stack {
     });
     httpApi.addRoutes({
       path: "/ui/{proxy+}",
-      methods: [apigateway.HttpMethod.ANY],
+      methods: apiMethods,
       integration: apiIntegration,
       authorizer: new HttpUserPoolAuthorizer("UserPoolAuthorizer", userPool, {
         userPoolClients: [userPoolClient],

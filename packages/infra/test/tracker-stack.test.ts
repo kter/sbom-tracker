@@ -164,19 +164,26 @@ describe("TrackerStack", () => {
       Properties: { IntegrationUri: getAtt(functionId(10, 512), "Arn") },
     });
     const target = { "Fn::Join": ["", ["integrations/", ref(integrationId)]] };
-    template.resourceCountIs("AWS::ApiGatewayV2::Route", 2);
-    template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
-      RouteKey: "ANY /v1/{proxy+}",
-      AuthorizationType: "CUSTOM",
-      AuthorizerId: ref(apiKeyAuthId),
-      Target: target,
-    });
-    template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
-      RouteKey: "ANY /ui/{proxy+}",
-      AuthorizationType: "JWT",
-      AuthorizerId: ref(jwtAuthId),
-      Target: target,
-    });
+    const methods = ["GET", "POST", "PATCH", "DELETE"];
+    template.resourceCountIs("AWS::ApiGatewayV2::Route", methods.length * 2);
+    for (const method of methods) {
+      template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
+        RouteKey: `${method} /v1/{proxy+}`,
+        AuthorizationType: "CUSTOM",
+        AuthorizerId: ref(apiKeyAuthId),
+        Target: target,
+      });
+      template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
+        RouteKey: `${method} /ui/{proxy+}`,
+        AuthorizationType: "JWT",
+        AuthorizerId: ref(jwtAuthId),
+        Target: target,
+      });
+    }
+    // OPTIONS must stay unrouted so API Gateway answers CORS preflight without an authorizer.
+    const routeKeys = Object.values(template.findResources("AWS::ApiGatewayV2::Route"))
+      .map((route) => (route as { Properties: { RouteKey: string } }).Properties.RouteKey);
+    expect(routeKeys.some((key) => key.startsWith("ANY ") || key.startsWith("OPTIONS "))).toBe(false);
     template.hasResourceProperties("AWS::ApiGatewayV2::Stage", {
       StageName: "$default",
       AutoDeploy: true,
