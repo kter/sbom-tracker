@@ -50,6 +50,8 @@ test("project lifecycle: upload, analyze, audit, portfolio views, rename and del
       return analyze.count();
     }, { timeout: 120_000, intervals: [3_000] }).toBe(1);
     await expect(page.getByRole("region", { name: "Findings" })).toContainText("Critical", { ignoreCase: true });
+    // OSV's ranges for this advisory are [1.0.0, 1.2.6) and [0, 0.2.4); 1.2.0 needs 1.2.6.
+    await expect(page.getByRole("row").filter({ has: analyze })).toContainText("1.2.6");
   });
 
   await test.step("record an analysis and check the audit trail", async () => {
