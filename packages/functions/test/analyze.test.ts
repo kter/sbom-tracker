@@ -319,7 +319,7 @@ describe("analyze", () => {
     const [subject, message] = notify.mock.calls[0]!;
     expect(subject).toBe("[SBOM Tracker] 53 new findings in 52 projects (53 high)");
     expect(message.match(/^  HIGH /gm)).toHaveLength(50);
-    expect(message).toContain(`project-0 - 2 findings\n\n  HIGH     9.8  new (CVE-2026-0000)\n    ${purl}`);
+    expect(message).toContain(`project-0 - 2 findings (showing 1)\n\n  HIGH     9.8  new (CVE-2026-0000)\n    ${purl}`);
     expect(message).toContain("...and 3 more findings. See the project pages above.");
   });
 

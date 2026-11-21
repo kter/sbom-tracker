@@ -68,13 +68,26 @@ export function formatFindingsNotification(
   const subject = formatSubject(findings, groups.length, groups.length === 1 ? groups[0]?.name : undefined);
   const lines = [`${countLabel(findings.length, "new finding")} in ${countLabel(groups.length, "project")}.`];
   const baseUrl = webUrl && singleLine(webUrl);
-  let remaining = maxFindings;
+  // Share the display cap round-robin so one large project cannot hide every other project.
+  const shown = new Map(groups.map(({ id }) => [id, 0]));
+  for (let left = maxFindings, progress = true; left && progress;) {
+    progress = false;
+    for (const { id, items } of groups) {
+      const count = shown.get(id)!;
+      if (left && count < items.length) {
+        shown.set(id, count + 1);
+        left--;
+        progress = true;
+      }
+    }
+  }
   for (const { id, name, version, items } of groups) {
-    lines.push("", `${name}${version ? ` (version ${version})` : ""} - ${countLabel(items.length, "finding")}`);
+    const limit = shown.get(id)!;
+    const cut = limit < items.length ? ` (showing ${limit})` : "";
+    lines.push("", `${name}${version ? ` (version ${version})` : ""} - ${countLabel(items.length, "finding")}${cut}`);
     if (baseUrl) lines.push(`${baseUrl}/projects/${encodeURIComponent(id)}`);
-    if (!remaining) continue;
 
-    for (const finding of items.sort(compareFindings).slice(0, remaining)) {
+    for (const finding of items.sort(compareFindings).slice(0, limit)) {
       const { severity, cvssScore, vulnId, purl, aliases, summary, firstSeenAt, updatedAt } = finding;
       const score = cvssScore?.toFixed(1) ?? "";
       const cves = aliases.filter((alias) => alias.startsWith("CVE-")).map(singleLine);
@@ -84,7 +97,6 @@ export function formatFindingsNotification(
       const summaryLine = summary?.replace(/[\s\u0085]+/g, " ").trim();
       if (summaryLine) lines.push(`    ${truncate(summaryLine, 120)}`);
       if (baseUrl) lines.push(`    ${baseUrl}/vulns/${encodeURIComponent(vulnId)}`);
-      remaining--;
     }
   }
   if (findings.length > maxFindings) {

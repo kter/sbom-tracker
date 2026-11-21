@@ -119,18 +119,21 @@ describe("formatFindingsNotification", () => {
     ].join("\n"));
   });
 
-  it("limits the displayed findings while keeping project totals and links", () => {
+  it("shares the display cap across projects while keeping project totals and links", () => {
     const findings = [
-      ...Array.from({ length: 49 }, (_, index) => finding({ vulnId: `OSV-${index}` })),
+      ...Array.from({ length: 49 }, (_, index) => finding({ vulnId: `OSV-${String(index).padStart(2, "0")}` })),
       ...["OSV-52", "OSV-51", "OSV-50"].map((vulnId) => finding({ projectId: "p2", vulnId })),
       finding({ projectId: "p3", vulnId: "OSV-53" }),
     ];
     const { subject, body } = formatFindingsNotification(findings, new Map(), webUrl);
     expect(subject).toBe("[SBOM Tracker] 53 new findings in 3 projects (53 high)");
     expect(body.match(/\/vulns\//g)).toHaveLength(50);
+    expect(body).toContain(`p1 - 49 findings (showing 46)\n${webUrl}/projects/p1`);
+    expect(body).toContain(`${webUrl}/vulns/OSV-45`);
+    expect(body).not.toMatch(/OSV-4[678]/);
     expect(body).toContain(`p2 - 3 findings\n${webUrl}/projects/p2`);
-    expect(body).toContain(`${webUrl}/vulns/OSV-50`);
-    expect(body).not.toMatch(/OSV-5[123]/);
-    expect(body).toContain(`p3 - 1 finding\n${webUrl}/projects/p3\n\n...and 3 more findings. See the project pages above.\n\n`);
+    for (const id of ["OSV-50", "OSV-51", "OSV-52", "OSV-53"]) expect(body).toContain(`${webUrl}/vulns/${id}`);
+    expect(body).toContain(`p3 - 1 finding\n${webUrl}/projects/p3\n`);
+    expect(body).toContain("\n\n...and 3 more findings. See the project pages above.\n\n");
   });
 });
