@@ -53,10 +53,14 @@ Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は
 | Vulnerability（OSV のキャッシュ） | `VULN#{vulnId}` | `META` | `VULNS` | `{published または modified}#{vulnId}` |
 | AuditEntry（分析の監査履歴） | `PROJECT#{projectId}` | `AUDIT#{purl}#{vulnId}#{時刻}#{乱数}` | — | — |
 | ProjectName（名前と版の一意性を守る番兵） | `PROJECTNAME#{sha256(name,version)}` | `META` | — | — |
+| AliasMerge（別名をまとめるときの作業記録） | `PROJECT#{projectId}` | `MERGE#{purl}` | — | — |
 
 - Finding の状態は `open` / `resolved`（SBOM からコンポーネントが消えた、または OSV が報告しなくなった）の二つで、システムだけが付け外しする
 - 分析は本家と同じ五項目（状態、正当化、対応、詳細、抑制）を Finding のアイテムに持つ。`resolved` から `open` に戻っても分析は引き継がれる。値を変えると本家の `AnalysisCommentFormatter` と同じ文言の履歴が AuditEntry に積まれ、記録者はログインユーザーのメールアドレス（ID トークンの `email`）になる
 - Project の `openFindingCount` は、`open` で抑制していない Finding の数。抑制した Finding は通知しない
+- OSV は同じ問題を複数の ID で返すことがある（GHSA と PYSEC など）。同じ purl について返った ID を、`aliases` の直接の参照と共通の別名（CVE など）でまとめ、1 つの Finding にする。Finding のキーにはまとめ先の ID（GHSA、PYSEC、CVE、その他の順に優先し、同順位は辞書順）を使い、ほかの ID と別名は Finding の `aliases` に持つ。重大度とスコアはまとめ先のものを使い、まとめ先が `UNKNOWN` ならスコアの最も高い ID のものを使う
+- まとめ先が変わったとき（OSV に後から GHSA が加わったときなど）、古い ID の Finding は解析の中で消す。分析や監査履歴があり、まとめ先にまだ分析がなければ、それらをまとめ先へ引き継ぐ。監査履歴のコピーは AliasMerge の記録を先に書いてから行うので、途中で止まっても次の解析で再開する
+- まとめられた側の脆弱性キャッシュには `canonicalId` を付け、Vulnerabilities の一覧から外す。詳細画面はまとめ先へのリンクを出す
 - SBOM の取り込みは、Project の `ingestLeaseToken` / `ingestLeaseUntil` でプロジェクト単位に排他する。S3 の `eventTime` が `lastBomAt` より古い SBOM は取り込まない
 - 通知は Finding の `pendingNotification` トークンで少なくとも一度の送信を保証する。SNS への送信が失敗したら、元の SQS メッセージを失敗扱いにして再試行させる
 - SQS の二つのキューには DLQ（`maxReceiveCount`）を付け、可視性タイムアウトを Lambda のタイムアウト以上にする。解析できないメッセージはここに落ちる。DLQ には CloudWatch アラームを付け、SNS トピックに通知する（アラーム 2 つで月 0.2 ドル）

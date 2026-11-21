@@ -136,6 +136,7 @@ th, td { padding: 11px 13px; vertical-align: middle; }
 th:first-child, td:first-child { padding-left: 19px; }
 th:last-child, td:last-child { padding-right: 19px; }
 tbody th { min-width: 7rem; max-width: 20rem; font-weight: 650; overflow-wrap: anywhere; }
+.finding-aliases { display: block; font-size: .8rem; font-weight: 400; overflow-wrap: anywhere; }
 tbody tr + tr > * { border-top: 1px solid var(--border); }
 tbody tr:hover { background: var(--surface-muted); }
 .panel > .table-scroll:last-child, .panel > [role="tabpanel"]:last-child > .table-scroll:last-child { border-radius: 0 0 var(--radius) var(--radius); }

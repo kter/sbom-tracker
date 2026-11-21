@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { formatFindingAliases } from "./aliases";
 import { AnalysisPanel } from "./AnalysisPanel";
 import { enumLabel } from "./analysis";
 import type { Api, Finding, PortfolioFinding } from "./api";
@@ -30,7 +31,10 @@ export function FindingTable({ api, items, showProject = false, loading, error, 
       {items.map((finding) => (
         <ClickableRow key={JSON.stringify([finding.projectId, finding.findingId])}>
           <td><SeverityBadge severity={finding.severity} cvssScore={finding.cvssScore} /></td>
-          <th scope="row"><Link href={vulnerabilityHref(finding.vulnId)}>{finding.vulnId}</Link></th>
+          <th scope="row">
+            <Link href={vulnerabilityHref(finding.vulnId)}>{finding.vulnId}</Link>
+            {!!finding.aliases?.length && <small className="muted finding-aliases">{formatFindingAliases(finding.aliases)}</small>}
+          </th>
           <td><button type="button" className="row-trigger" data-row-action aria-haspopup="dialog" aria-label={`Analyze ${finding.purl} for ${finding.vulnId}`}
             onClick={(event) => setSelection({ finding, trigger: event.currentTarget })}><code className="purl">{finding.purl}</code></button></td>
           {showProject && <td><Link href={projectHref(finding.projectId)}>{"projectName" in finding ? finding.projectName : finding.projectId}</Link></td>}

@@ -6,8 +6,9 @@ export function publicFinding({ pendingNotification, analysisRevision, ...findin
   return { ...finding, findingId };
 }
 
-export function publicVulnerability({ scoringVersion, ...vulnerability }: Vulnerability) {
-  return vulnerability;
+export function publicVulnerability({ scoringVersion, groupedAliases, ...vulnerability }: Vulnerability) {
+  if (!groupedAliases) return vulnerability;
+  return { ...vulnerability, aliases: [...new Set([...vulnerability.aliases, ...groupedAliases])].sort() };
 }
 
 interface ProjectDependencies {

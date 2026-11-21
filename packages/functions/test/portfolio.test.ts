@@ -159,9 +159,9 @@ describe("portfolio findings", () => {
     expect(groups).toEqual({ total: 8, items: [
       {
         vulnId: "repeat", severity: "HIGH", cvssScore: 8.1, summary: "Remote issue",
-        projectCount: 2, suppressedCount: 1, findingCount: 3,
+        projectCount: 2, suppressedCount: 1, findingCount: 3, aliases: [],
       },
-      { vulnId: "single", severity: "HIGH", cvssScore: 8.1, projectCount: 1, suppressedCount: 0, findingCount: 1 },
+      { vulnId: "single", severity: "HIGH", cvssScore: 8.1, projectCount: 1, suppressedCount: 0, findingCount: 1, aliases: [] },
     ] });
     expect(await portfolio.listPortfolioFindings({ ...options, q: "repeat", suppressed: "false", offset: 0 }))
       .toMatchObject({ total: 1, items: [{ vulnId: "repeat", projectCount: 1, suppressedCount: 0, findingCount: 2 }] });

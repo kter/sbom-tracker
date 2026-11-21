@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { ANALYSIS_STATES } from "../../../core/src/analysis";
 import { SEVERITY_LEVELS } from "../../../core/src/severity";
+import { formatFindingAliases } from "../aliases";
 import type { Api, Finding, FindingGroup, PortfolioFindingOptions } from "../api";
 import { useResource } from "../data";
 import { analysisStateOptions, DEFAULT_FINDING_FILTERS, FindingFilterControls, findingStates, matchesFinding, SeverityFilter, suppressionValues } from "../finding-filters";
@@ -17,7 +18,10 @@ function GroupTable({ items, loading, error }: { items: FindingGroup[]; loading:
     {items.map((group) => (
       <ClickableRow key={group.vulnId}>
         <td><SeverityBadge severity={group.severity} cvssScore={group.cvssScore} /></td>
-        <th scope="row"><Link href={vulnerabilityHref(group.vulnId)} data-row-action>{group.vulnId}</Link></th>
+        <th scope="row">
+          <Link href={vulnerabilityHref(group.vulnId)} data-row-action>{group.vulnId}</Link>
+          {!!group.aliases?.length && <small className="muted finding-aliases">{formatFindingAliases(group.aliases)}</small>}
+        </th>
         <td className="finding-summary">{group.summary || "—"}</td>
         <td className="numeric">{group.findingCount}</td>
         <td className="numeric">{group.projectCount}</td>

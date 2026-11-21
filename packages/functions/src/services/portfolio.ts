@@ -29,6 +29,7 @@ interface RankedFinding {
 
 interface FindingGroup extends RankedFinding {
   vulnId: string;
+  aliases: string[];
   summary?: string;
   findingCount: number;
   projectCount: number;
@@ -102,7 +103,8 @@ export function createPortfolioService(repository: TrackerRepository) {
     async listVulnerabilities(options: SearchPage & { severity?: SeverityLevel }) {
       const query = options.q?.toLowerCase() ?? "";
       const page = await searchPage((page) => repository.listVulnerabilities(page), (item) =>
-        (!options.severity || item.severity === options.severity) && matches(query, item.id, item.summary, ...item.aliases)
+        (!options.severity || item.severity === options.severity) &&
+          matches(query, item.id, item.summary, ...item.aliases, ...(item.groupedAliases ?? []))
           ? item : undefined, options);
       const items = await mapInBatches(page.items, 10, async (item) => ({
         ...publicVulnerability(item), affectedProjectCount: (await repository.projectsForVulnerability(item.id)).length,
@@ -120,7 +122,7 @@ export function createPortfolioService(repository: TrackerRepository) {
         for await (const finding of allItems((page) => repository.listFindings(id, state, page, suppressed))) {
           if (severity && finding.severity !== severity) continue;
           if (analysisState && finding.analysis.state !== analysisState) continue;
-          if (!matches(query, finding.vulnId, finding.purl, finding.summary, name)) continue;
+          if (!matches(query, finding.vulnId, finding.purl, finding.summary, name, ...finding.aliases)) continue;
           items.push({ ...publicFinding(finding), projectName: name, projectVersion: version });
         }
         return items;
@@ -128,20 +130,23 @@ export function createPortfolioService(repository: TrackerRepository) {
       const findings = byProject.flat().sort((a, b) => compareRank(a, b) || b.firstSeenAt.localeCompare(a.firstSeenAt));
       if (!groupBy) return { items: findings.slice(offset, offset + limit), total: findings.length };
 
-      const byVulnerability = new Map<string, { group: FindingGroup; projects: Set<string> }>();
-      for (const { vulnId, severity, cvssScore, summary, projectId, analysis } of findings) {
+      const byVulnerability = new Map<string, {
+        group: Omit<FindingGroup, "aliases">; projects: Set<string>; aliases: Set<string>;
+      }>();
+      for (const { vulnId, severity, cvssScore, summary, projectId, analysis, aliases } of findings) {
         let entry = byVulnerability.get(vulnId);
         if (!entry) {
           const group = { vulnId, severity, cvssScore, summary, findingCount: 0, projectCount: 0, suppressedCount: 0 };
-          entry = { group, projects: new Set() };
+          entry = { group, projects: new Set(), aliases: new Set() };
           byVulnerability.set(vulnId, entry);
         }
         entry.projects.add(projectId);
+        for (const alias of aliases) entry.aliases.add(alias);
         entry.group.projectCount = entry.projects.size;
         entry.group.findingCount++;
         if (analysis.suppressed) entry.group.suppressedCount++;
       }
-      const groups = [...byVulnerability.values()].map(({ group }) => group)
+      const groups: FindingGroup[] = [...byVulnerability.values()].map(({ group, aliases }) => ({ ...group, aliases: [...aliases].sort() }))
         .sort((a, b) => compareRank(a, b) || b.findingCount - a.findingCount);
       return { items: groups.slice(offset, offset + limit), total: groups.length };
     },

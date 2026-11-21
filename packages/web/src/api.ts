@@ -57,6 +57,7 @@ export interface Finding extends RankedFinding {
   projectId: string;
   purl: string;
   vulnId: string;
+  aliases: string[];
   summary?: string;
   firstSeenAt: string;
   updatedAt: string;
@@ -66,6 +67,7 @@ export interface Finding extends RankedFinding {
 
 export interface Vulnerability extends RankedFinding {
   id: string;
+  canonicalId?: string;
   modified: string;
   published?: string;
   fetchedAt: string;
@@ -98,6 +100,7 @@ export interface PortfolioFinding extends Finding {
 
 export interface FindingGroup extends RankedFinding {
   vulnId: string;
+  aliases: string[];
   summary?: string;
   findingCount: number;
   projectCount: number;

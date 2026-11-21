@@ -4,6 +4,7 @@ import type { OsvClient } from "@sbom-tracker/core";
 import type { Finding, Vulnerability } from "../src/repository.js";
 import { createAnalysisService } from "../src/services/analysis.js";
 import { analyze } from "../src/services/analyze.js";
+import { createPortfolioService } from "../src/services/portfolio.js";
 import { finding, memory, now, project, sqs, timestamp } from "./fakes.js";
 
 const purl = "pkg:npm/%40example/tool@1";
@@ -15,6 +16,9 @@ const cached: Vulnerability = {
   scoringVersion: SCORING_VERSION,
 };
 const reviewed = { ...DEFAULT_ANALYSIS, state: "NOT_AFFECTED", details: "Reviewed", suppressed: true } as const;
+const ghsa = "GHSA-v9pv-5gc8-w2m6";
+const pysec = "PYSEC-2026-4339";
+const cve = "CVE-2026-96639";
 
 function setup() {
   const db = memory();
@@ -32,7 +36,7 @@ function setup() {
     await db.repository.writeComponents(id, [{ key: purl, name: "tool", purl, licenses: [] }], []);
   };
   const store = (vulnId: string, state: Finding["state"], overrides: Partial<Finding> = {}) => db.storeFinding({
-    purl, projectId: "p1", vulnId, state, severity: "LOW", firstSeenAt: old, updatedAt: old, analysis: DEFAULT_ANALYSIS, ...overrides,
+    purl, projectId: "p1", vulnId, state, severity: "LOW", aliases: [], firstSeenAt: old, updatedAt: old, analysis: DEFAULT_ANALYSIS, ...overrides,
   });
   return { db, notify, queryBatch, getVulnerability, dependencies, addProject, store };
 }
@@ -43,6 +47,128 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("analyze", () => {
+  it("emits one GHSA finding and notification per purl and keeps alias lookup working", async () => {
+    const { db, notify, queryBatch, getVulnerability, dependencies, addProject } = setup();
+    await addProject("p1");
+    const secondPurl = "pkg:npm/other@1";
+    await db.repository.writeComponents("p1", [{ key: secondPurl, purl: secondPurl, name: "other", licenses: [] }], []);
+    getVulnerability.mockImplementation(async (id) => id === ghsa
+      ? { id, modified: old, summary: "GHSA summary", database_specific: { severity: "CRITICAL" } }
+      : { id, modified: old, aliases: [ghsa, cve] });
+    queryBatch.mockResolvedValue(new Map([[purl, [pysec, ghsa, pysec]], [secondPurl, [pysec]]]));
+
+    expect(await analyze(sqs(["scan", { purls: [purl, secondPurl] }]), dependencies)).toEqual({ batchItemFailures: [] });
+    expect(await db.repository.findingsForPurl("p1", purl)).toMatchObject([{
+      vulnId: ghsa, severity: "CRITICAL", summary: "GHSA summary", aliases: [cve, pysec],
+    }]);
+    expect(await db.repository.findingsForPurl("p1", secondPurl)).toMatchObject([{ vulnId: pysec, severity: "UNKNOWN" }]);
+    expect(db.projects.get("p1")?.openFindingCount).toBe(2);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(
+      "SBOM Tracker: 2 newly opened findings", `p1 ${purl} ${ghsa} CRITICAL\np1 ${secondPurl} ${pysec} UNKNOWN`,
+    );
+    expect(await db.repository.getVulnerability(pysec)).toMatchObject({ canonicalId: ghsa });
+    const portfolio = createPortfolioService(db.repository);
+    expect(await portfolio.listVulnerabilities({ q: pysec, limit: 20 })).toMatchObject({ items: [{ id: ghsa, aliases: [cve, pysec] }] });
+    expect(await portfolio.listPortfolioFindings({ groupBy: "vulnerability", q: cve, limit: 20, offset: 0 }))
+      .toMatchObject({ items: [{ vulnId: ghsa, aliases: [cve, pysec] }, { vulnId: pysec, aliases: [cve, ghsa] }] });
+  });
+
+  it("opens the GHSA as new when it joins a PYSEC-only finding and removes the old pending notification", async () => {
+    const { db, notify, queryBatch, getVulnerability, dependencies, addProject } = setup();
+    await addProject("p1");
+    getVulnerability.mockImplementation(async (id) => ({ id, modified: old, aliases: [cve] }));
+    queryBatch.mockResolvedValueOnce(new Map([[purl, [pysec]]])).mockResolvedValue(new Map([[purl, [pysec, ghsa]]]));
+    notify.mockRejectedValueOnce(new Error("SNS unavailable"));
+    const event = sqs(["scan", { purls: [purl] }]);
+    expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [{ itemIdentifier: "scan" }] });
+    expect(await db.repository.getFinding("p1", { purl, vulnId: pysec })).toMatchObject({ pendingNotification: "1" });
+    expect(db.projects.get("p1")?.openFindingCount).toBe(1);
+    expect((await db.repository.getVulnerability(pysec))?.canonicalId).toBeUndefined();
+
+    expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
+    expect(await db.repository.findingsForPurl("p1", purl)).toMatchObject([{ vulnId: ghsa, state: "open", aliases: [cve, pysec] }]);
+    expect(db.projects.get("p1")?.openFindingCount).toBe(1);
+    expect(notify.mock.calls).toEqual([
+      ["SBOM Tracker: 1 newly opened findings", `p1 ${purl} ${pysec} UNKNOWN`],
+      ["SBOM Tracker: 1 newly opened findings", `p1 ${purl} ${ghsa} UNKNOWN`],
+    ]);
+    expect(await db.repository.listAuditTrail("p1", { purl, vulnId: ghsa })).toEqual([]);
+    expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["open", "resolved"] as const)("carries all analysis and audit entries from a %s alias", async (state) => {
+    const { db, notify, queryBatch, dependencies, addProject, store } = setup();
+    await addProject("p1");
+    store(pysec, state);
+    const key = { purl, vulnId: pysec };
+    const canonical = { purl, vulnId: ghsa };
+    const review = createAnalysisService(db.repository);
+    const { finding: previous, trail } = await review.recordAnalysis("p1", key, {
+      analysisState: "NOT_AFFECTED", analysisJustification: "CODE_NOT_PRESENT", analysisResponse: "UPDATE",
+      analysisDetails: "Reviewed", suppressed: true, comment: "Reviewed one day earlier",
+    }, "reviewer", new Date(old));
+    queryBatch.mockResolvedValue(new Map([[purl, [pysec, ghsa]]]));
+
+    expect(await analyze(sqs(["scan", { purls: [purl] }]), dependencies)).toEqual({ batchItemFailures: [] });
+    expect(await db.repository.getFinding("p1", key)).toBeUndefined();
+    expect(await db.repository.listAuditTrail("p1", key)).toEqual([]);
+    expect(await review.getAnalysis("p1", canonical)).toMatchObject({
+      finding: { state: "open", analysis: previous.analysis },
+      trail: [...trail, { timestamp, commenter: "system", comment: `Merged from ${pysec} (alias of ${ghsa})` }],
+    });
+    expect(db.projects.get("p1")?.openFindingCount).toBe(0);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("keeps the canonical analysis and discards the alias trail when canonical is suppressed=%s", async (suppressed) => {
+    const { db, notify, queryBatch, dependencies, addProject, store } = setup();
+    await addProject("p1");
+    store(ghsa, "open");
+    store(pysec, "open");
+    const key = { purl, vulnId: pysec };
+    const canonical = { purl, vulnId: ghsa };
+    const review = createAnalysisService(db.repository);
+    const { finding: previous, trail } = await review.recordAnalysis("p1", canonical, {
+      analysisState: "IN_TRIAGE", suppressed,
+    }, "canonical reviewer", new Date(old));
+    await review.recordAnalysis("p1", key, { analysisState: "EXPLOITABLE", comment: "Old analysis" }, "alias reviewer", new Date(old));
+    queryBatch.mockResolvedValue(new Map([[purl, [pysec, ghsa]]]));
+
+    expect(await analyze(sqs(["scan", { purls: [purl] }]), dependencies)).toEqual({ batchItemFailures: [] });
+    expect(await db.repository.getFinding("p1", key)).toBeUndefined();
+    expect(await db.repository.listAuditTrail("p1", key)).toEqual([]);
+    expect(await review.getAnalysis("p1", canonical)).toMatchObject({
+      finding: { analysis: previous.analysis },
+      trail: [...trail, { timestamp, commenter: "system", comment: `Alias ${pysec} merged; its analysis was not carried over` }],
+    });
+    expect(db.projects.get("p1")?.openFindingCount).toBe(suppressed ? 0 : 1);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("copies an audit-only alias and updates an existing canonical finding using scored and summarized members", async () => {
+    const { db, queryBatch, dependencies, addProject, store } = setup();
+    await addProject("p1");
+    store(ghsa, "open");
+    store(pysec, "resolved");
+    const review = createAnalysisService(db.repository);
+    const { trail } = await review.recordAnalysis("p1", { purl, vulnId: pysec }, { comment: "Old note" }, "reviewer", new Date(old));
+    for (const [id, fields] of [
+      [ghsa, { severity: "UNKNOWN", cvssScore: undefined }],
+      [pysec, { severity: "HIGH", cvssScore: 7, summary: "First member summary" }],
+      [cve, { severity: "CRITICAL", cvssScore: 7, summary: "Higher severity summary" }],
+      ["OSV-3", { severity: "CRITICAL", cvssScore: 6 }],
+    ] as const) db.vulnerabilities.set(id, { ...cached, id, ...fields, aliases: ["SHARED"] });
+    queryBatch.mockResolvedValue(new Map([[purl, ["OSV-3", cve, pysec, ghsa]]]));
+
+    expect(await analyze(sqs(["scan", { purls: [purl] }]), dependencies)).toEqual({ batchItemFailures: [] });
+    expect(await review.getAnalysis("p1", { purl, vulnId: ghsa })).toMatchObject({
+      finding: { severity: "CRITICAL", cvssScore: 7, summary: "First member summary", aliases: [cve, "OSV-3", pysec, "SHARED"] },
+      trail: [...trail, { commenter: "system" }],
+    });
+    expect(db.projects.get("p1")?.openFindingCount).toBe(1);
+  });
+
   it("adds, resolves and reopens findings, preserves suppression and reuses the cache", async () => {
     const { db, notify, queryBatch, getVulnerability, dependencies, addProject, store } = setup();
     await addProject("p1");
@@ -125,7 +251,7 @@ describe("analyze", () => {
     });
     db.storeFinding(original);
     const cacheWrite = vi.spyOn(db.repository, "cacheVulnerability");
-    const scoreUpdate = vi.spyOn(db.repository, "updateFindingSeverity");
+    const scoreUpdate = vi.spyOn(db.repository, "updateFindingDetails");
     const event = sqs(["scan", { purls: [purl] }]);
 
     expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
@@ -135,8 +261,11 @@ describe("analyze", () => {
       modified: old, fetchedAt: timestamp, severity: "MEDIUM", cvssScore: 7.9,
       cvssV3Score: 9.8, cvssV4Score: 7.9, scoringVersion: SCORING_VERSION,
     });
-    expect(scoreUpdate).toHaveBeenCalledExactlyOnceWith(original, { severity: "MEDIUM", cvssScore: 7.9 });
-    expect(await db.repository.getFinding("p1", original)).toEqual({ ...original, severity: "MEDIUM", cvssScore: 7.9 });
+    expect(scoreUpdate).toHaveBeenCalledExactlyOnceWith(original, {
+      severity: "MEDIUM", cvssScore: 7.9, summary: undefined, aliases: [],
+    });
+    const { summary: _summary, ...withoutSummary } = original;
+    expect(await db.repository.getFinding("p1", original)).toEqual({ ...withoutSummary, severity: "MEDIUM", cvssScore: 7.9 });
     expect(db.projects.get("p1")?.openFindingCount).toBe(1);
     expect(notify).not.toHaveBeenCalled();
 
@@ -157,12 +286,14 @@ describe("analyze", () => {
     db.storeFinding(resolved);
     queryBatch.mockResolvedValue(new Map([[purl, [open.vulnId]]]));
     const cacheWrite = vi.spyOn(db.repository, "cacheVulnerability");
-    const scoreUpdate = vi.spyOn(db.repository, "updateFindingSeverity");
+    const scoreUpdate = vi.spyOn(db.repository, "updateFindingDetails");
 
     expect(await analyze(sqs(["scan", { purls: [purl] }]), dependencies)).toEqual({ batchItemFailures: [] });
     expect(getVulnerability).not.toHaveBeenCalled();
     expect(cacheWrite).not.toHaveBeenCalled();
-    expect(scoreUpdate).toHaveBeenCalledExactlyOnceWith(open, { severity: "LOW", cvssScore: undefined });
+    expect(scoreUpdate).toHaveBeenCalledExactlyOnceWith(open, {
+      severity: "LOW", cvssScore: undefined, summary: undefined, aliases: [],
+    });
     const { cvssScore: _, ...withoutScore } = open;
     expect(await db.repository.getFinding("p1", open)).toEqual(withoutScore);
     expect(await db.repository.getFinding("p1", resolved)).toEqual(resolved);
