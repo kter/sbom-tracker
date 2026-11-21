@@ -330,6 +330,11 @@ describe("TrackerStack", () => {
       },
     });
     const webDomain = getAtt(distributionId, "DomainName");
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Timeout: 300,
+      MemorySize: 512,
+      Environment: { Variables: { WEB_URL: { "Fn::Join": ["", ["https://", webDomain]] } } },
+    });
     const callbackUrls = [{ "Fn::Join": ["", ["https://", webDomain, "/auth/callback/"]] }, "http://localhost:5173/auth/callback/"];
     const logoutUrls = [{ "Fn::Join": ["", ["https://", webDomain, "/"]] }, "http://localhost:5173/"];
     const userPoolId = template.getResourceId("AWS::Cognito::UserPool", {
@@ -419,6 +424,11 @@ describe("TrackerStack", () => {
     });
     domainTemplate.hasResourceProperties("AWS::ApiGatewayV2::Api", {
       CorsConfiguration: Match.objectLike({ AllowOrigins: ["https://app.dev.example.com", "http://localhost:5173"] }),
+    });
+    domainTemplate.hasResourceProperties("AWS::Lambda::Function", {
+      Timeout: 300,
+      MemorySize: 512,
+      Environment: { Variables: { WEB_URL: "https://app.dev.example.com" } },
     });
   });
 
