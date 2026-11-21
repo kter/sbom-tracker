@@ -32,8 +32,13 @@ export function memory() {
   const findings = new Map<string, Finding>();
   const auditTrails = new Map<string, AuditEntry[]>();
   const packages = new Map<string, TrackedPackage>();
-  const vulnerabilities = new Map<string, Vulnerability>();
+  type CachedVulnerability = Omit<Vulnerability, "scoringVersion"> & Partial<Pick<Vulnerability, "scoringVersion">>;
+  const vulnerabilities = new Map<string, CachedVulnerability>();
   const findingId = (id: string, purl: string, vulnId: string) => JSON.stringify([id, purl, vulnId]);
+
+  function vulnerabilityRecord({ scoringVersion = 1, ...value }: CachedVulnerability): Vulnerability {
+    return { ...value, scoringVersion };
+  }
 
   function storeFinding(finding: Finding) {
     const key = findingId(finding.projectId, finding.purl, finding.vulnId);
@@ -133,6 +138,15 @@ export function memory() {
       storeFinding(existing ? { ...finding, analysis: existing.analysis, analysisRevision: existing.analysisRevision } : finding);
       return true;
     },
+    async updateFindingSeverity(finding, { severity, cvssScore }) {
+      const key = findingId(finding.projectId, finding.purl, finding.vulnId);
+      const existing = findings.get(key);
+      if (existing?.state === "open") {
+        const updated = { ...existing, severity, cvssScore };
+        if (cvssScore === undefined) delete updated.cvssScore;
+        findings.set(key, updated);
+      }
+    },
     async setFindingState(finding, state, updatedAt) {
       const existing = findings.get(findingId(finding.projectId, finding.purl, finding.vulnId));
       if (!existing || existing.state !== finding.state || existing.analysis.suppressed !== finding.analysis.suppressed) return false;
@@ -167,11 +181,20 @@ export function memory() {
     async listPackages(before, options) {
       return page([...packages.values()].filter((item) => before === undefined || (item.lastCheckedAt ?? "0") < before), options);
     },
-    async getVulnerability(id) { return vulnerabilities.get(id); },
-    async cacheVulnerability(value) { vulnerabilities.set(value.id, value); },
+    async getVulnerability(id) {
+      const value = vulnerabilities.get(id);
+      return value && vulnerabilityRecord(value);
+    },
+    async cacheVulnerability(value) {
+      const old = vulnerabilities.get(value.id);
+      if (old && (old.modified > value.modified ||
+          (old.modified === value.modified && (old.scoringVersion ?? 1) >= value.scoringVersion))) return false;
+      vulnerabilities.set(value.id, value);
+      return true;
+    },
     async listVulnerabilities(options) {
-      const key = ({ published, modified, id }: Vulnerability) => `${published ?? modified}#${id}`;
-      return page([...vulnerabilities.values()].sort((a, b) => key(b).localeCompare(key(a))), options);
+      const key = ({ published, modified, id }: CachedVulnerability) => `${published ?? modified}#${id}`;
+      return page([...vulnerabilities.values()].sort((a, b) => key(b).localeCompare(key(a))).map(vulnerabilityRecord), options);
     },
   };
 

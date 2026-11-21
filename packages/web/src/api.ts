@@ -72,6 +72,8 @@ export interface Vulnerability extends RankedFinding {
   summary?: string;
   aliases: string[];
   cvssVectors: string[];
+  cvssV3Score?: number;
+  cvssV4Score?: number;
   references: { type: string; url: string }[];
 }
 

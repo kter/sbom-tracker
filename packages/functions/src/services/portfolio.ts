@@ -3,7 +3,7 @@ import type { AnalysisState, SeverityLevel } from "@sbom-tracker/core";
 import { BadRequest, NotFound } from "../errors.js";
 import { allItems } from "../repository.js";
 import type { FindingState, Page, PageOptions, SuppressionFilter, TrackerRepository } from "../repository.js";
-import { publicFinding } from "./projects.js";
+import { publicFinding, publicVulnerability } from "./projects.js";
 
 interface SearchPage {
   q?: string;
@@ -105,7 +105,7 @@ export function createPortfolioService(repository: TrackerRepository) {
         (!options.severity || item.severity === options.severity) && matches(query, item.id, item.summary, ...item.aliases)
           ? item : undefined, options);
       const items = await mapInBatches(page.items, 10, async (item) => ({
-        ...item, affectedProjectCount: (await repository.projectsForVulnerability(item.id)).length,
+        ...publicVulnerability(item), affectedProjectCount: (await repository.projectsForVulnerability(item.id)).length,
       }));
       return { ...page, items };
     },

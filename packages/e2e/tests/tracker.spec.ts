@@ -6,6 +6,7 @@ const username = process.env.E2E_USERNAME ?? "e2e@sbom-tracker.invalid";
 // minimist 1.2.0 has a CRITICAL GHSA advisory (prototype pollution) that OSV has reported for years.
 const criticalPurl = "pkg:npm/minimist@1.2.0";
 const criticalVuln = "GHSA-xvch-5gv4-984h";
+const v4Vuln = "GHSA-g3hv-75wg-m249";
 
 async function signIn(page: Page) {
   await page.goto("/");
@@ -104,6 +105,13 @@ test("project lifecycle: upload, analyze, audit, portfolio views, rename and del
     await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Vulnerabilities" }).click();
     await page.getByLabel("Search vulnerabilities").fill(criticalVuln);
     await expect(page.getByRole("region", { name: "Vulnerabilities" }).getByRole("link", { name: criticalVuln })).toBeVisible();
+  });
+
+  await test.step("vulnerability page shows the CVSS v4.0 base score", async () => {
+    // GHSA-g3hv-75wg-m249 (minimatch) only has a CVSS v4.0 vector: AV:N/AC:L/AT:N/PR:N/UI:N/VA:L → 6.9.
+    await page.goto(`/vulns/${v4Vuln}`);
+    await expect(page.getByText(/CVSS v4\.0\s*6\.9/)).toBeVisible();
+    await expect(page.getByText("CVSS v3.x")).toHaveCount(0);
   });
 
   await test.step("rename the project", async () => {

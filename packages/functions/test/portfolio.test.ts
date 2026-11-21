@@ -1,4 +1,4 @@
-import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
+import { DEFAULT_ANALYSIS, SCORING_VERSION } from "@sbom-tracker/core";
 import { describe, expect, it, vi } from "vitest";
 import { BadRequest, NotFound } from "../src/errors.js";
 import type { Vulnerability } from "../src/repository.js";
@@ -11,7 +11,8 @@ const npm = "pkg:npm/%40scope/library@1";
 const pypi = "pkg:pypi/library@2";
 const maven = "pkg:maven/org.example/library";
 const cached = (id: string, overrides: Partial<Vulnerability> = {}): Vulnerability => ({
-  id, severity: "HIGH", modified: timestamp, fetchedAt: timestamp, aliases: [], cvssVectors: [], references: [], ...overrides,
+  id, severity: "HIGH", modified: timestamp, fetchedAt: timestamp, aliases: [], cvssVectors: [], references: [],
+  scoringVersion: SCORING_VERSION, ...overrides,
 });
 
 describe("portfolio components", () => {

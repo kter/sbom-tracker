@@ -52,6 +52,11 @@ function projectRecord({ ingestLeaseToken, ingestLeaseUntil, ...item }: Item): P
   return record<Project>(item);
 }
 
+function vulnerabilityRecord(item: Item): Vulnerability {
+  const { scoringVersion = 1, ...attributes } = record<Vulnerability>(item);
+  return { ...attributes, scoringVersion };
+}
+
 function findingRecord({ analysisState, analysisJustification, analysisResponse, analysisDetails, suppressed, ...item }: Item): Finding {
   return {
     ...record<Omit<Finding, "projectId" | "analysis">>(item),
@@ -423,6 +428,19 @@ export function createDynamoRepository(
       else if (!previous) actions.push(projectExists(projectId));
       return writeIf(new TransactWriteCommand({ TransactItems: actions }));
     },
+    async updateFindingSeverity(finding, { severity, cvssScore }) {
+      const scoreUpdate = cvssScore === undefined ? " REMOVE cvssScore" : ", cvssScore = :cvssScore";
+      await writeIf(new UpdateCommand({
+        TableName: tableName, Key: findingKey(finding.projectId, finding),
+        ConditionExpression: "#state = :open",
+        UpdateExpression: `SET severity = :severity${scoreUpdate}`,
+        ExpressionAttributeNames: { "#state": "state" },
+        ExpressionAttributeValues: {
+          ":open": "open", ":severity": severity,
+          ...(cvssScore === undefined ? {} : { ":cvssScore": cvssScore }),
+        },
+      }));
+    },
     setFindingState(finding, state, updatedAt) {
       if (state === finding.state) return Promise.resolve(true);
       const { suppressed } = finding.analysis;
@@ -519,21 +537,25 @@ export function createDynamoRepository(
 
     async getVulnerability(id) {
       const item = await get(meta(vulnPk(id)));
-      return item && record<Vulnerability>(item);
+      return item && vulnerabilityRecord(item);
     },
-    async cacheVulnerability(vulnerability) {
-      await writeIf(new PutCommand({
+    cacheVulnerability(vulnerability) {
+      const olderScoringVersion = vulnerability.scoringVersion > 1
+        ? "attribute_not_exists(#scoringVersion) OR #scoringVersion < :scoringVersion"
+        : "#scoringVersion < :scoringVersion";
+      return writeIf(new PutCommand({
         TableName: tableName, Item: {
           ...vulnerability, ...meta(vulnPk(vulnerability.id)),
           GSI1PK: "VULNS", GSI1SK: `${vulnerability.published ?? vulnerability.modified}#${vulnerability.id}`,
         },
-        ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified",
-        ExpressionAttributeNames: { "#modified": "modified" },
-        ExpressionAttributeValues: { ":modified": vulnerability.modified },
+        ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified OR " +
+          `(#modified = :modified AND (${olderScoringVersion}))`,
+        ExpressionAttributeNames: { "#modified": "modified", "#scoringVersion": "scoringVersion" },
+        ExpressionAttributeValues: { ":modified": vulnerability.modified, ":scoringVersion": vulnerability.scoringVersion },
       }));
     },
     listVulnerabilities: (page) => mappedPage(
-      { partition: "VULNS", index: true, newestFirst: true }, page, record<Vulnerability>,
+      { partition: "VULNS", index: true, newestFirst: true }, page, vulnerabilityRecord,
     ),
   };
 }

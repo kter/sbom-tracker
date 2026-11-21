@@ -50,6 +50,9 @@ export interface Vulnerability {
   severity: SeverityLevel;
   cvssVectors: string[];
   cvssScore?: number;
+  cvssV3Score?: number;
+  cvssV4Score?: number;
+  scoringVersion: number;
   references: NonNullable<OsvVulnerability["references"]>;
   fetchedAt: string;
 }
@@ -89,6 +92,7 @@ export interface TrackerRepository {
   findingsForPurl(projectId: string, purl: string): Promise<Finding[]>;
   projectsForVulnerability(id: string): Promise<string[]>;
   openFinding(finding: Finding, previous: Finding | undefined): Promise<boolean>;
+  updateFindingSeverity(finding: Finding, update: Pick<Finding, "severity" | "cvssScore">): Promise<void>;
   setFindingState(finding: Finding, state: FindingState, updatedAt: string): Promise<boolean>;
   clearFindingNotification(finding: Finding, pendingNotification: string): Promise<void>;
   listAuditTrail(projectId: string, key: FindingKey): Promise<AuditEntry[]>;
@@ -102,7 +106,7 @@ export interface TrackerRepository {
   listPackages(before: string | undefined, page: PageOptions): Promise<Page<TrackedPackage>>;
 
   getVulnerability(id: string): Promise<Vulnerability | undefined>;
-  cacheVulnerability(vulnerability: Vulnerability): Promise<void>;
+  cacheVulnerability(vulnerability: Vulnerability): Promise<boolean>;
   listVulnerabilities(page: PageOptions): Promise<Page<Vulnerability>>;
 }
 

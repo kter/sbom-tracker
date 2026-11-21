@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { SEVERITY_LEVELS } from "../../../core/src/severity";
 import type { Api, PageOptions, Severity } from "../api";
+import { cvssScoreVersion } from "../cvss";
 import { usePage } from "../data";
 import { SeverityFilter } from "../finding-filters";
 import { queryChoice, readQuery } from "../query";
@@ -15,15 +16,21 @@ function VulnerabilityList({ api, q, severity }: { api: Api; q: string; severity
 
   return <>
     <DataTable label="Vulnerabilities" columns={["ID", "Severity", "Published", "Summary", "Affected projects"]}>
-      {page.items.map((vulnerability) => (
-        <tr key={vulnerability.id}>
-          <th scope="row"><Link href={vulnerabilityHref(vulnerability.id)}>{vulnerability.id}</Link></th>
-          <td><SeverityBadge severity={vulnerability.severity} cvssScore={vulnerability.cvssScore} /></td>
-          <td><DateTime value={vulnerability.published} /></td>
-          <td className="finding-summary">{vulnerability.summary || "—"}</td>
-          <td className="numeric">{vulnerability.affectedProjectCount}</td>
-        </tr>
-      ))}
+      {page.items.map((vulnerability) => {
+        const scoreVersion = cvssScoreVersion(vulnerability);
+        return (
+          <tr key={vulnerability.id}>
+            <th scope="row"><Link href={vulnerabilityHref(vulnerability.id)}>{vulnerability.id}</Link></th>
+            <td>
+              <SeverityBadge severity={vulnerability.severity} cvssScore={vulnerability.cvssScore} />
+              {scoreVersion && <> <small className="muted">{scoreVersion}</small></>}
+            </td>
+            <td><DateTime value={vulnerability.published} /></td>
+            <td className="finding-summary">{vulnerability.summary || "—"}</td>
+            <td className="numeric">{vulnerability.affectedProjectCount}</td>
+          </tr>
+        );
+      })}
       {!page.items.length && !page.loading && !page.error && <tr><td colSpan={5} className="empty">No vulnerabilities.</td></tr>}
     </DataTable>
     <PageControls {...page} />
