@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { BatchWriteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
+import { DEFAULT_ANALYSIS, SCORING_VERSION } from "@sbom-tracker/core";
 import { describe, expect, it, vi } from "vitest";
 import { createDynamoRepository } from "../src/adapters/dynamo-repository.js";
 import type { DynamoSend } from "../src/adapters/dynamo-repository.js";
 import { BadRequest, Conflict, NotFound } from "../src/errors.js";
 import { InvalidPageToken } from "../src/repository.js";
-import type { Finding } from "../src/repository.js";
+import type { Finding, Vulnerability } from "../src/repository.js";
 import { project, timestamp } from "./fakes.js";
 
 const purl = "pkg:npm/%40scope/lib@1";
@@ -485,15 +485,52 @@ describe("DynamoRepository", () => {
     });
   });
 
-  it("caches OSV data only when the stored version is older or absent", async () => {
+  it("updates or removes the score and changes severity only while the finding is open", async () => {
     const { send, repository } = setup();
-    const vulnerability = {
+    await repository.updateFindingSeverity(finding, { severity: "MEDIUM", cvssScore: 0 });
+    expect(send.mock.calls[0]?.[0]).toBeInstanceOf(UpdateCommand);
+    expect(send.mock.calls[0]?.[0].input).toEqual({
+      TableName: "Tracker", Key: findingKey, ConditionExpression: "#state = :open",
+      UpdateExpression: "SET severity = :severity, cvssScore = :cvssScore",
+      ExpressionAttributeNames: { "#state": "state" },
+      ExpressionAttributeValues: { ":open": "open", ":severity": "MEDIUM", ":cvssScore": 0 },
+    });
+
+    send.mockRejectedValueOnce(conditional);
+    await repository.updateFindingSeverity(finding, { severity: "UNKNOWN" });
+    expect(send.mock.calls[1]?.[0]).toBeInstanceOf(UpdateCommand);
+    expect(send.mock.calls[1]?.[0].input).toEqual({
+      TableName: "Tracker", Key: findingKey, ConditionExpression: "#state = :open",
+      UpdateExpression: "SET severity = :severity REMOVE cvssScore",
+      ExpressionAttributeNames: { "#state": "state" },
+      ExpressionAttributeValues: { ":open": "open", ":severity": "UNKNOWN" },
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows a scoring-version upgrade at the same OSV revision and reads unversioned entries as v1", async () => {
+    const { send, repository } = setup();
+    const legacy = {
       id: "OSV-1", modified: timestamp, aliases: [], severity: "HIGH", cvssVectors: [], references: [], fetchedAt: timestamp,
-    } as const;
-    await repository.cacheVulnerability({ ...vulnerability, aliases: [], cvssVectors: [], references: [] });
-    expect(send.mock.calls[0]?.[0].input).toMatchObject({
-      Item: { PK: "VULN#OSV-1", SK: "META", GSI1PK: "VULNS", GSI1SK: `${timestamp}#OSV-1`, ...vulnerability },
-      ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified",
+    } satisfies Omit<Vulnerability, "scoringVersion">;
+    const key = { PK: "VULN#OSV-1", SK: "META", GSI1PK: "VULNS", GSI1SK: `${timestamp}#OSV-1` };
+    send.mockResolvedValueOnce({ Item: { ...key, ...legacy } });
+    expect(await repository.getVulnerability(legacy.id)).toEqual({ ...legacy, scoringVersion: 1 });
+
+    const upgraded = { ...legacy, cvssScore: 7.9, cvssV3Score: 9.8, cvssV4Score: 7.9, scoringVersion: SCORING_VERSION };
+    expect(await repository.cacheVulnerability(upgraded)).toBe(true);
+    expect(send.mock.calls[1]?.[0]).toBeInstanceOf(PutCommand);
+    expect(send.mock.calls[1]?.[0].input).toEqual({
+      TableName: "Tracker", Item: { ...key, ...upgraded },
+      ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified OR " +
+        "(#modified = :modified AND (attribute_not_exists(#scoringVersion) OR #scoringVersion < :scoringVersion))",
+      ExpressionAttributeNames: { "#modified": "modified", "#scoringVersion": "scoringVersion" },
+      ExpressionAttributeValues: { ":modified": timestamp, ":scoringVersion": SCORING_VERSION },
+    });
+    await repository.cacheVulnerability({ ...legacy, scoringVersion: 1 });
+    expect(send.mock.calls[2]?.[0].input).toMatchObject({
+      ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified OR " +
+        "(#modified = :modified AND (#scoringVersion < :scoringVersion))",
     });
   });
 
@@ -502,7 +539,7 @@ describe("DynamoRepository", () => {
     const published = "2026-10-01T00:00:00.000Z";
     const vulnerability = {
       id: "OSV-1", modified: timestamp, published, aliases: [], severity: "HIGH", cvssVectors: [],
-      cvssScore: 7.8, references: [], fetchedAt: timestamp,
+      cvssScore: 7.8, references: [], fetchedAt: timestamp, scoringVersion: SCORING_VERSION,
     } as const;
     const value = { ...vulnerability, aliases: [], cvssVectors: [], references: [] };
     const key = { PK: "VULN#OSV-1", SK: "META", GSI1PK: "VULNS", GSI1SK: `${published}#OSV-1` };

@@ -1,16 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
+import { DEFAULT_ANALYSIS, SCORING_VERSION } from "@sbom-tracker/core";
 import type { OsvClient } from "@sbom-tracker/core";
 import type { Finding, Vulnerability } from "../src/repository.js";
 import { createAnalysisService } from "../src/services/analysis.js";
 import { analyze } from "../src/services/analyze.js";
-import { memory, now, project, sqs, timestamp } from "./fakes.js";
+import { finding, memory, now, project, sqs, timestamp } from "./fakes.js";
 
 const purl = "pkg:npm/%40example/tool@1";
 const old = "2026-10-01T00:00:00.000Z";
 const cvssVector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
+const cvssV4Vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:H/SI:H/SA:H";
 const cached: Vulnerability = {
   id: "returns", modified: old, severity: "LOW", aliases: [], cvssVectors: [], cvssScore: 3.1, references: [], fetchedAt: old,
+  scoringVersion: SCORING_VERSION,
 };
 const reviewed = { ...DEFAULT_ANALYSIS, state: "NOT_AFFECTED", details: "Reviewed", suppressed: true } as const;
 
@@ -60,7 +62,8 @@ describe("analyze", () => {
     expect(queryBatch).toHaveBeenCalledExactlyOnceWith([purl]);
     expect(getVulnerability).toHaveBeenCalledExactlyOnceWith("new");
     expect(db.vulnerabilities.get("new")).toMatchObject({
-      severity: "HIGH", cvssVectors: [cvssVector], cvssScore: 9.8, aliases: ["CVE-2026-0000"], published: old,
+      severity: "HIGH", cvssVectors: [cvssVector], cvssScore: 9.8, cvssV3Score: 9.8, scoringVersion: SCORING_VERSION,
+      aliases: ["CVE-2026-0000"], published: old,
       references: [{ type: "ADVISORY", url: "https://example.test" }], fetchedAt: timestamp,
     });
     expect(await db.repository.getFinding("p1", { purl, vulnId: "gone" })).toMatchObject({ state: "resolved", updatedAt: timestamp });
@@ -85,6 +88,86 @@ describe("analyze", () => {
     expect(notify.mock.calls[0]?.[1]).not.toMatch(/^p1 .+ (reports|quiet-return|ignored) /m);
     expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
     expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the stored score when a concurrent cache write wins", async () => {
+    const { db, queryBatch, dependencies, addProject, store } = setup();
+    await addProject("p1");
+    db.vulnerabilities.set(cached.id, { ...cached, scoringVersion: 1 });
+    store(cached.id, "open");
+    queryBatch.mockResolvedValue(new Map([[purl, [cached.id]]]));
+    vi.spyOn(db.repository, "cacheVulnerability").mockImplementationOnce(async () => {
+      db.vulnerabilities.set(cached.id, { ...cached, severity: "MEDIUM", cvssScore: 6.2, cvssV4Score: 6.2 });
+      return false;
+    });
+
+    expect(await analyze(sqs(["scan", { purls: [purl] }]), dependencies)).toEqual({ batchItemFailures: [] });
+    expect(await db.repository.getFinding("p1", { purl, vulnId: cached.id }))
+      .toMatchObject({ severity: "MEDIUM", cvssScore: 6.2 });
+  });
+
+  it.each([1, undefined])("refreshes a cache entry with scoring version %s at the same OSV revision", async (scoringVersion) => {
+    const { db, notify, queryBatch, getVulnerability, dependencies, addProject } = setup();
+    await addProject("p1");
+    const { scoringVersion: _, ...legacy } = cached;
+    db.vulnerabilities.set(cached.id, {
+      ...legacy, cvssVectors: [cvssVector, cvssV4Vector], cvssScore: 9.8,
+      ...(scoringVersion === undefined ? {} : { scoringVersion }),
+    });
+    getVulnerability.mockResolvedValue({
+      id: cached.id, modified: old,
+      severity: [{ score: cvssVector }, { score: cvssV4Vector }], database_specific: { severity: "MODERATE" },
+    });
+    queryBatch.mockResolvedValue(new Map([[purl, [cached.id]]]));
+    const original = finding({
+      purl, vulnId: cached.id, severity: "CRITICAL", cvssScore: 9.8, summary: "Existing summary",
+      firstSeenAt: old, updatedAt: old, analysis: { ...reviewed, suppressed: false }, analysisRevision: old,
+    });
+    db.storeFinding(original);
+    const cacheWrite = vi.spyOn(db.repository, "cacheVulnerability");
+    const scoreUpdate = vi.spyOn(db.repository, "updateFindingSeverity");
+    const event = sqs(["scan", { purls: [purl] }]);
+
+    expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
+    expect(getVulnerability).toHaveBeenCalledExactlyOnceWith(cached.id);
+    expect(cacheWrite).toHaveBeenCalledTimes(1);
+    expect(db.vulnerabilities.get(cached.id)).toMatchObject({
+      modified: old, fetchedAt: timestamp, severity: "MEDIUM", cvssScore: 7.9,
+      cvssV3Score: 9.8, cvssV4Score: 7.9, scoringVersion: SCORING_VERSION,
+    });
+    expect(scoreUpdate).toHaveBeenCalledExactlyOnceWith(original, { severity: "MEDIUM", cvssScore: 7.9 });
+    expect(await db.repository.getFinding("p1", original)).toEqual({ ...original, severity: "MEDIUM", cvssScore: 7.9 });
+    expect(db.projects.get("p1")?.openFindingCount).toBe(1);
+    expect(notify).not.toHaveBeenCalled();
+
+    expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
+    expect(getVulnerability).toHaveBeenCalledTimes(1);
+    expect(cacheWrite).toHaveBeenCalledTimes(1);
+    expect(scoreUpdate).toHaveBeenCalledTimes(1);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("uses a current cache entry to update open findings and leaves resolved findings alone", async () => {
+    const { db, notify, queryBatch, getVulnerability, dependencies, addProject } = setup();
+    await addProject("p1");
+    db.vulnerabilities.set("OSV-1", { ...cached, id: "OSV-1", cvssScore: undefined });
+    const open = finding({ purl, severity: "LOW", cvssScore: 7.8, analysis: reviewed, pendingNotification: "pending" });
+    const resolved = finding({ purl, vulnId: "resolved", state: "resolved", cvssScore: 9.1 });
+    db.storeFinding(open);
+    db.storeFinding(resolved);
+    queryBatch.mockResolvedValue(new Map([[purl, [open.vulnId]]]));
+    const cacheWrite = vi.spyOn(db.repository, "cacheVulnerability");
+    const scoreUpdate = vi.spyOn(db.repository, "updateFindingSeverity");
+
+    expect(await analyze(sqs(["scan", { purls: [purl] }]), dependencies)).toEqual({ batchItemFailures: [] });
+    expect(getVulnerability).not.toHaveBeenCalled();
+    expect(cacheWrite).not.toHaveBeenCalled();
+    expect(scoreUpdate).toHaveBeenCalledExactlyOnceWith(open, { severity: "LOW", cvssScore: undefined });
+    const { cvssScore: _, ...withoutScore } = open;
+    expect(await db.repository.getFinding("p1", open)).toEqual(withoutScore);
+    expect(await db.repository.getFinding("p1", resolved)).toEqual(resolved);
+    expect(db.projects.get("p1")?.openFindingCount).toBe(0);
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("publishes once across records with a 50-finding cap and reports only failed SQS messages", async () => {

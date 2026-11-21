@@ -1,5 +1,6 @@
 export * from "./analysis.js";
 export * from "./cvss.js";
+export * from "./cvss4.js";
 export * from "./findings.js";
 export * from "./osv.js";
 export * from "./purl.js";

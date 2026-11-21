@@ -1,5 +1,5 @@
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
-import { DEFAULT_ANALYSIS, deriveSeverity, diffFindings, hasVersion, normalizePurl } from "@sbom-tracker/core";
+import { DEFAULT_ANALYSIS, deriveSeverity, diffFindings, hasVersion, normalizePurl, SCORING_VERSION } from "@sbom-tracker/core";
 import type { OsvClient } from "@sbom-tracker/core";
 import type { Finding, TrackerRepository, Vulnerability } from "../repository.js";
 import { processBatch } from "./queue.js";
@@ -48,14 +48,20 @@ export async function analyze(
 
   async function getVulnerability(vulnId: string, timestamp: string) {
     let vulnerability = vulnerabilities.get(vulnId) ?? await repository.getVulnerability(vulnId);
-    if (!vulnerability) {
+    if (!vulnerability || vulnerability.scoringVersion < SCORING_VERSION) {
+      // The cache stores the derived level, so refetch to recover GHSA's source severity.
       const details = await osv.getVulnerability(vulnId);
-      const { level, cvssVectors, cvssScore } = deriveSeverity(details);
+      const { level, ...cvss } = deriveSeverity(details);
       vulnerability = {
         id: vulnId, modified: details.modified, published: details.published, summary: details.summary, aliases: details.aliases ?? [],
-        severity: level, cvssVectors, cvssScore, references: details.references ?? [], fetchedAt: timestamp,
+        severity: level, ...cvss, scoringVersion: SCORING_VERSION, references: details.references ?? [], fetchedAt: timestamp,
       };
-      await repository.cacheVulnerability(vulnerability);
+      if (!await repository.cacheVulnerability(vulnerability)) {
+        vulnerability = await repository.getVulnerability(vulnId);
+        if (!vulnerability || vulnerability.scoringVersion < SCORING_VERSION) {
+          throw new Error(`Could not refresh cached vulnerability ${vulnId}`);
+        }
+      }
     }
     vulnerabilities.set(vulnId, vulnerability);
     return vulnerability;
@@ -92,7 +98,15 @@ export async function analyze(
         const previous = await repository.findingsForPurl(projectId, purl);
         const previousById = new Map(previous.map((finding) => [finding.vulnId, finding]));
         for (const finding of previous) rememberNotification(finding);
-        const { added, resolved } = diffFindings(previous.filter((f) => f.state !== "resolved"), current);
+        const { added, resolved, unchanged } = diffFindings(previous.filter((f) => f.state === "open"), current);
+
+        for (const { vulnId } of unchanged) {
+          const finding = previousById.get(vulnId)!;
+          const { severity, cvssScore } = detailsById.get(vulnId)!;
+          if (finding.severity !== severity || finding.cvssScore !== cvssScore) {
+            await repository.updateFindingSeverity(finding, { severity, cvssScore });
+          }
+        }
 
         for (const { vulnId } of added) {
           const prior = previousById.get(vulnId);

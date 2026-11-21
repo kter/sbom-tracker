@@ -200,7 +200,8 @@ describe("API handler", () => {
     db.storeFinding({ ...value, vulnId: "OSV-3", analysis: { ...DEFAULT_ANALYSIS, suppressed: true } });
     db.storeFinding({ ...value, projectId: "p2", state: "resolved" });
     db.vulnerabilities.set("OSV-1", {
-      id: "OSV-1", modified: timestamp, severity: "HIGH", cvssVectors: [], cvssScore: 7.8, aliases: [], references: [], fetchedAt: timestamp,
+      id: "OSV-1", modified: timestamp, severity: "HIGH", cvssVectors: [], cvssScore: 7.8, cvssV3Score: 8.8, cvssV4Score: 7.8,
+      aliases: [], references: [], fetchedAt: timestamp, scoringVersion: 2,
     });
     const uiPath = "/ui/projects/p1/findings";
     const findingId = findingIdFor(purl, "OSV-1");
@@ -208,6 +209,8 @@ describe("API handler", () => {
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ purl, findingId, state: "open", analysis: DEFAULT_ANALYSIS, cvssScore: 7.8 });
     expect(items[0]).not.toHaveProperty("pendingNotification");
+    expect(items[0]).not.toHaveProperty("cvssV3Score");
+    expect(items[0]).not.toHaveProperty("cvssV4Score");
     const all = await handler(http("GET", uiPath, { queryStringParameters: { state: "all" } }));
     expect(JSON.parse(all.body!).items).toHaveLength(2);
     const suppressed = await handler(http("GET", uiPath, { queryStringParameters: { suppressed: "true" } }));
@@ -220,7 +223,10 @@ describe("API handler", () => {
     const stillResolved = await handler(http("GET", uiPath, { queryStringParameters: { state: "resolved" } }));
     expect(JSON.parse(stillResolved.body!).items).toMatchObject([{ vulnId: "OSV-2", state: "resolved" }]);
     const cached = await handler(http("GET", "/ui/vulns/OSV-1"));
-    expect(JSON.parse(cached.body!)).toMatchObject({ id: "OSV-1", projectIds: ["p1"], cvssScore: 7.8 });
+    expect(JSON.parse(cached.body!)).toMatchObject({
+      id: "OSV-1", projectIds: ["p1"], cvssScore: 7.8, cvssV3Score: 8.8, cvssV4Score: 7.8,
+    });
+    expect(JSON.parse(cached.body!)).not.toHaveProperty("scoringVersion");
     expect(await handler(http("GET", "/ui/vulns/missing"))).toMatchObject({ statusCode: 404 });
   });
 
@@ -272,8 +278,8 @@ describe("API handler", () => {
     db.storeFinding(value);
     db.packages.set(value.purl, { purl: value.purl });
     db.vulnerabilities.set(value.vulnId, {
-      id: value.vulnId, modified: timestamp, severity: "HIGH", cvssScore: 7.8, cvssVectors: [], aliases: [],
-      references: [], fetchedAt: timestamp,
+      id: value.vulnId, modified: timestamp, severity: "HIGH", cvssScore: 7.8, cvssV3Score: 8.8, cvssV4Score: 7.8,
+      cvssVectors: [], aliases: [], references: [], fetchedAt: timestamp, scoringVersion: 2,
     });
     const get = (path: string, queryStringParameters: Record<string, string> = {}) =>
       handler(http("GET", path, { queryStringParameters }));
@@ -283,7 +289,7 @@ describe("API handler", () => {
     expect(await get("/ui/component")).toMatchObject({ statusCode: 400 });
     expect(await get("/ui/component", { purl: "pkg:npm/missing@1" })).toMatchObject({ statusCode: 404 });
     expect(JSON.parse((await get("/ui/vulnerabilities", { q: "osv", severity: "HIGH" })).body!))
-      .toMatchObject({ items: [{ id: value.vulnId, cvssScore: 7.8, affectedProjectCount: 1 }] });
+      .toMatchObject({ items: [{ id: value.vulnId, cvssScore: 7.8, cvssV3Score: 8.8, cvssV4Score: 7.8, affectedProjectCount: 1 }] });
     expect(JSON.parse((await get("/ui/findings", { groupBy: "vulnerability", state: "all", suppressed: "all" })).body!))
       .toMatchObject({ items: [{ vulnId: value.vulnId, projectCount: 1 }], total: 1 });
     expect(JSON.parse((await get("/ui/findings", { offset: "1" })).body!)).toEqual({ items: [], total: 1 });

@@ -1,9 +1,13 @@
 import { BadRequest, Conflict, NotFound } from "../errors.js";
-import type { Finding, FindingState, PageOptions, Project, SuppressionFilter, TrackerRepository } from "../repository.js";
+import type { Finding, FindingState, PageOptions, Project, SuppressionFilter, TrackerRepository, Vulnerability } from "../repository.js";
 
 export function publicFinding({ pendingNotification, analysisRevision, ...finding }: Finding) {
   const findingId = Buffer.from(JSON.stringify([finding.purl, finding.vulnId])).toString("base64url");
   return { ...finding, findingId };
+}
+
+export function publicVulnerability({ scoringVersion, ...vulnerability }: Vulnerability) {
+  return vulnerability;
 }
 
 interface ProjectDependencies {
@@ -55,7 +59,7 @@ export function createProjectsService({ repository, now, id }: ProjectDependenci
       const vulnerability = await repository.getVulnerability(vulnId);
       if (!vulnerability) throw new NotFound("Vulnerability not found");
       const projectIds = await repository.projectsForVulnerability(vulnId);
-      return { ...vulnerability, projectIds };
+      return { ...publicVulnerability(vulnerability), projectIds };
     },
   };
 }

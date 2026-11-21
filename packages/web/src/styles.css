@@ -202,6 +202,7 @@ button.row-trigger { border: 0; background: none; color: var(--primary); padding
 .detail-panel h2 { margin-bottom: 10px; }
 .plain-list, .tag-list { list-style: none; margin: 0; padding: 0; }
 .plain-list { display: grid; gap: 7px; overflow-wrap: anywhere; }
+.cvss-scores { display: flex; flex-wrap: wrap; column-gap: 16px; margin-bottom: 10px; }
 .tag-list { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag { white-space: normal; overflow-wrap: anywhere; }
 .reference-type { color: var(--muted); display: inline-block; font-size: .77rem; font-weight: 670; margin-right: 8px; }
