@@ -7,6 +7,10 @@ const username = process.env.E2E_USERNAME ?? "e2e@sbom-tracker.invalid";
 const criticalPurl = "pkg:npm/minimist@1.2.0";
 const criticalVuln = "GHSA-xvch-5gv4-984h";
 const v4Vuln = "GHSA-g3hv-75wg-m249";
+// pillow 12.2.0: OSV returns both GHSA-v9pv-5gc8-w2m6 and its twin PYSEC-2026-4339 (shared CVE-2026-96639).
+const pillowPurl = "pkg:pypi/pillow@12.2.0";
+const groupedVuln = "GHSA-v9pv-5gc8-w2m6";
+const aliasVuln = "PYSEC-2026-4339";
 
 async function signIn(page: Page) {
   await page.goto("/");
@@ -90,6 +94,18 @@ test("project lifecycle: upload, analyze, audit, portfolio views, rename and del
 
     await page.getByRole("button", { name: "Grouped by vulnerability" }).click();
     await expect(page.getByRole("region", { name: "Findings grouped by vulnerability" }).getByRole("row")).not.toHaveCount(0);
+  });
+
+  await test.step("OSV aliases are grouped into one finding", async () => {
+    await page.goto(`/audit?q=${groupedVuln}`);
+    const row = page.getByRole("region", { name: "Findings" }).getByRole("row").filter({ hasText: name });
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText(pillowPurl);
+    await expect(row).toContainText(aliasVuln);
+    // The PYSEC twin is not a finding of its own; its page points to the grouped record.
+    await page.goto(`/vulns/${aliasVuln}`);
+    await expect(page.getByText("Alias of")).toBeVisible();
+    await expect(page.getByRole("link", { name: groupedVuln, exact: true })).toBeVisible();
   });
 
   await test.step("components page finds the package and shows where it is used", async () => {

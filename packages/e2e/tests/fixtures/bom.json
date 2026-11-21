@@ -39,6 +39,12 @@
       "name": "minimatch",
       "version": "10.2.6",
       "purl": "pkg:npm/minimatch@10.2.6"
+    },
+    {
+      "type": "library",
+      "name": "pillow",
+      "version": "12.2.0",
+      "purl": "pkg:pypi/pillow@12.2.0"
     }
   ]
 }
