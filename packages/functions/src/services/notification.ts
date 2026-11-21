@@ -88,12 +88,13 @@ export function formatFindingsNotification(
     if (baseUrl) lines.push(`${baseUrl}/projects/${encodeURIComponent(id)}`);
 
     for (const finding of items.sort(compareFindings).slice(0, limit)) {
-      const { severity, cvssScore, vulnId, purl, aliases, summary, firstSeenAt, updatedAt } = finding;
+      const { severity, cvssScore, vulnId, purl, aliases, summary, fixedVersion, firstSeenAt, updatedAt } = finding;
       const score = cvssScore?.toFixed(1) ?? "";
       const cves = aliases.filter((alias) => alias.startsWith("CVE-")).map(singleLine);
       const cveLabel = cves.length ? ` (${cves.join(", ")})` : "";
       const reopened = Date.parse(firstSeenAt) < Date.parse(updatedAt) ? "  [reopened]" : "";
       lines.push("", `  ${severity.padEnd(8)} ${score.padEnd(4)} ${singleLine(vulnId)}${cveLabel}${reopened}`, `    ${singleLine(purl)}`);
+      if (fixedVersion) lines.push(`    Fixed in: ${singleLine(fixedVersion)}`);
       const summaryLine = summary?.replace(/[\s\u0085]+/g, " ").trim();
       if (summaryLine) lines.push(`    ${truncate(summaryLine, 120)}`);
       if (baseUrl) lines.push(`    ${baseUrl}/vulns/${encodeURIComponent(vulnId)}`);

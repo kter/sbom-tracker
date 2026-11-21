@@ -19,6 +19,11 @@ const reviewed = { ...DEFAULT_ANALYSIS, state: "NOT_AFFECTED", details: "Reviewe
 const ghsa = "GHSA-v9pv-5gc8-w2m6";
 const pysec = "PYSEC-2026-4339";
 const cve = "CVE-2026-96639";
+const affectedPackage = { purl: "pkg:npm/%40example/tool", name: "@example/tool", ecosystem: "npm" };
+const fixEvents = (fixed: string) => [{ introduced: "0" }, { fixed }];
+const affectedRanges = (fixed: string): Vulnerability["affectedRanges"] => [
+  { ...affectedPackage, type: "SEMVER", events: fixEvents(fixed) },
+];
 
 function setup() {
   const db = memory();
@@ -72,6 +77,18 @@ describe("analyze", () => {
     expect(await portfolio.listVulnerabilities({ q: pysec, limit: 20 })).toMatchObject({ items: [{ id: ghsa, aliases: [cve, pysec] }] });
     expect(await portfolio.listPortfolioFindings({ groupBy: "vulnerability", q: cve, limit: 20, offset: 0 }))
       .toMatchObject({ items: [{ vulnId: ghsa, aliases: [cve, pysec] }, { vulnId: pysec, aliases: [cve, ghsa] }] });
+  });
+
+  it.each([undefined, "2.0.0"])("prefers the canonical fix %s and falls back in canonical member order", async (canonicalFix) => {
+    const { db, queryBatch, dependencies, addProject } = setup();
+    await addProject("p1");
+    for (const [id, fixed] of [[ghsa, canonicalFix], [pysec, "1.8.0"], [cve, "1.2.0"]] as const) {
+      db.vulnerabilities.set(id, { ...cached, id, aliases: ["SHARED"], affectedRanges: fixed ? affectedRanges(fixed) : undefined });
+    }
+    queryBatch.mockResolvedValue(new Map([[purl, [cve, pysec, ghsa]]]));
+
+    expect(await analyze(sqs(["scan", { purls: [purl] }]), dependencies)).toEqual({ batchItemFailures: [] });
+    expect(await db.repository.findingsForPurl("p1", purl)).toMatchObject([{ vulnId: ghsa, fixedVersion: canonicalFix ?? "1.8.0" }]);
   });
 
   it("opens the GHSA as new when it joins a PYSEC-only finding and removes the old pending notification", async () => {
@@ -174,7 +191,13 @@ describe("analyze", () => {
     const { db, notify, queryBatch, getVulnerability, dependencies, addProject, store } = setup();
     await addProject("p1");
     await addProject("p2");
-    db.vulnerabilities.set(cached.id, cached);
+    db.vulnerabilities.set(cached.id, { ...cached, affectedRanges: affectedRanges("1.5.0") });
+    getVulnerability.mockResolvedValueOnce({
+      id: "new", summary: "Example vulnerability", published: old, modified: timestamp, severity: [{ score: cvssVector }],
+      aliases: ["CVE-2026-0000"], references: [{ type: "ADVISORY", url: "https://example.test" }],
+      database_specific: { severity: "HIGH" },
+      affected: [{ package: affectedPackage, ranges: [{ type: "SEMVER", events: fixEvents("1.2.6") }], versions: ["1"] }],
+    });
     for (const id of ["reports", "quiet-return"]) db.vulnerabilities.set(id, { ...cached, id });
     const reviewedUnsuppressed = { ...reviewed, suppressed: false };
     store("returns", "resolved", { analysis: reviewedUnsuppressed });
@@ -192,13 +215,16 @@ describe("analyze", () => {
       severity: "HIGH", cvssVectors: [cvssVector], cvssScore: 9.8, cvssV3Score: 9.8, scoringVersion: SCORING_VERSION,
       aliases: ["CVE-2026-0000"], published: old,
       references: [{ type: "ADVISORY", url: "https://example.test" }], fetchedAt: timestamp,
+      affectedRanges: affectedRanges("1.2.6"),
     });
+    expect(db.vulnerabilities.get("new")).not.toHaveProperty("affected");
     expect(await db.repository.getFinding("p1", { purl, vulnId: "gone" })).toMatchObject({ state: "resolved", updatedAt: timestamp });
     expect(await db.repository.getFinding("p1", { purl, vulnId: "returns" })).toMatchObject({
       state: "open", firstSeenAt: old, updatedAt: timestamp, severity: "LOW", cvssScore: 3.1, analysis: reviewedUnsuppressed,
+      fixedVersion: "1.5.0",
     });
     expect(await db.repository.getFinding("p1", { purl, vulnId: "new" })).toMatchObject({
-      state: "open", summary: "Example vulnerability", severity: "HIGH", cvssScore: 9.8, firstSeenAt: timestamp,
+      state: "open", summary: "Example vulnerability", severity: "HIGH", cvssScore: 9.8, firstSeenAt: timestamp, fixedVersion: "1.2.6",
     });
     expect(await db.repository.getFinding("p1", { purl, vulnId: "reports" }))
       .toMatchObject({ state: "open", updatedAt: old, analysis: reviewed });
@@ -211,7 +237,8 @@ describe("analyze", () => {
     expect(db.packages.get(purl)?.lastCheckedAt).toBe(timestamp);
     expect(notify).toHaveBeenCalledTimes(1);
     const p1Body = notify.mock.calls[0]?.[1].split("\n\np2 - ")[0];
-    expect(p1Body).toContain(`  LOW      3.1  returns  [reopened]\n    ${purl}`);
+    expect(p1Body).toContain(`  LOW      3.1  returns  [reopened]\n    ${purl}\n    Fixed in: 1.5.0`);
+    expect(p1Body).toContain(`    ${purl}\n    Fixed in: 1.2.6\n    Example vulnerability`);
     expect(p1Body).not.toMatch(/^  \w+ +(?:\d\.\d +)?(?:gone|reports|quiet-return|ignored)\b/m);
     expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
     expect(notify).toHaveBeenCalledTimes(1);
@@ -224,13 +251,47 @@ describe("analyze", () => {
     store(cached.id, "open");
     queryBatch.mockResolvedValue(new Map([[purl, [cached.id]]]));
     vi.spyOn(db.repository, "cacheVulnerability").mockImplementationOnce(async () => {
-      db.vulnerabilities.set(cached.id, { ...cached, severity: "MEDIUM", cvssScore: 6.2, cvssV4Score: 6.2 });
+      db.vulnerabilities.set(cached.id, { ...cached, severity: "MEDIUM", cvssScore: 6.2, cvssV4Score: 6.2, affectedRanges: affectedRanges("2") });
       return false;
     });
 
     expect(await analyze(sqs(["scan", { purls: [purl] }]), dependencies)).toEqual({ batchItemFailures: [] });
     expect(await db.repository.getFinding("p1", { purl, vulnId: cached.id }))
-      .toMatchObject({ severity: "MEDIUM", cvssScore: 6.2 });
+      .toMatchObject({ severity: "MEDIUM", cvssScore: 6.2, fixedVersion: "2" });
+  });
+
+  it.each([undefined, "pending"])("refreshes v2 and adds the fix to an unchanged open finding with notification token %s", async (pendingNotification) => {
+    const { db, notify, queryBatch, getVulnerability, dependencies, addProject } = setup();
+    await addProject("p1");
+    db.vulnerabilities.set(cached.id, { ...cached, cvssScore: undefined, scoringVersion: 2 });
+    const open = finding({ purl, vulnId: cached.id, severity: "LOW", pendingNotification });
+    db.storeFinding(open);
+    queryBatch.mockResolvedValue(new Map([[purl, [open.vulnId]]]));
+    getVulnerability.mockResolvedValue({
+      id: cached.id, modified: old, database_specific: { severity: "LOW" },
+      affected: [{ package: affectedPackage, ranges: [{ type: "SEMVER", events: fixEvents("2.0.0") }] }],
+    });
+    const update = vi.spyOn(db.repository, "updateFindingDetails");
+    const event = sqs(["scan", { purls: [purl] }]);
+
+    expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
+    expect(getVulnerability).toHaveBeenCalledExactlyOnceWith(cached.id);
+    expect(db.vulnerabilities.get(cached.id)).toMatchObject({
+      modified: old, scoringVersion: 3, affectedRanges: affectedRanges("2.0.0"),
+    });
+    expect(update).toHaveBeenCalledExactlyOnceWith(open, {
+      severity: "LOW", cvssScore: undefined, summary: undefined, aliases: [], fixedVersion: "2.0.0",
+    });
+    expect(await db.repository.getFinding("p1", open)).toEqual({ ...open, fixedVersion: "2.0.0", pendingNotification: undefined });
+    expect(db.projects.get("p1")?.openFindingCount).toBe(1);
+    if (pendingNotification) {
+      expect(notify).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.stringContaining(`    ${purl}\n    Fixed in: 2.0.0`));
+    } else {
+      expect(notify).not.toHaveBeenCalled();
+    }
+    expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledTimes(pendingNotification ? 1 : 0);
   });
 
   it.each([1, undefined])("refreshes a cache entry with scoring version %s at the same OSV revision", async (scoringVersion) => {
@@ -263,7 +324,7 @@ describe("analyze", () => {
       cvssV3Score: 9.8, cvssV4Score: 7.9, scoringVersion: SCORING_VERSION,
     });
     expect(scoreUpdate).toHaveBeenCalledExactlyOnceWith(original, {
-      severity: "MEDIUM", cvssScore: 7.9, summary: undefined, aliases: [],
+      severity: "MEDIUM", cvssScore: 7.9, summary: undefined, aliases: [], fixedVersion: undefined,
     });
     const { summary: _summary, ...withoutSummary } = original;
     expect(await db.repository.getFinding("p1", original)).toEqual({ ...withoutSummary, severity: "MEDIUM", cvssScore: 7.9 });
@@ -281,7 +342,7 @@ describe("analyze", () => {
     const { db, notify, queryBatch, getVulnerability, dependencies, addProject } = setup();
     await addProject("p1");
     db.vulnerabilities.set("OSV-1", { ...cached, id: "OSV-1", cvssScore: undefined });
-    const open = finding({ purl, severity: "LOW", cvssScore: 7.8, analysis: reviewed, pendingNotification: "pending" });
+    const open = finding({ purl, severity: "LOW", cvssScore: 7.8, fixedVersion: "2", analysis: reviewed, pendingNotification: "pending" });
     const resolved = finding({ purl, vulnId: "resolved", state: "resolved", cvssScore: 9.1 });
     db.storeFinding(open);
     db.storeFinding(resolved);
@@ -293,10 +354,10 @@ describe("analyze", () => {
     expect(getVulnerability).not.toHaveBeenCalled();
     expect(cacheWrite).not.toHaveBeenCalled();
     expect(scoreUpdate).toHaveBeenCalledExactlyOnceWith(open, {
-      severity: "LOW", cvssScore: undefined, summary: undefined, aliases: [],
+      severity: "LOW", cvssScore: undefined, summary: undefined, aliases: [], fixedVersion: undefined,
     });
-    const { cvssScore: _, ...withoutScore } = open;
-    expect(await db.repository.getFinding("p1", open)).toEqual(withoutScore);
+    const { cvssScore: _, fixedVersion: _fixedVersion, ...withoutDetails } = open;
+    expect(await db.repository.getFinding("p1", open)).toEqual(withoutDetails);
     expect(await db.repository.getFinding("p1", resolved)).toEqual(resolved);
     expect(db.projects.get("p1")?.openFindingCount).toBe(0);
     expect(notify).not.toHaveBeenCalled();

@@ -2,7 +2,7 @@ import { normalizePurl, purlParts, SEVERITY_LEVELS } from "@sbom-tracker/core";
 import type { AnalysisState, SeverityLevel } from "@sbom-tracker/core";
 import { BadRequest, NotFound } from "../errors.js";
 import { allItems } from "../repository.js";
-import type { FindingState, Page, PageOptions, SuppressionFilter, TrackerRepository } from "../repository.js";
+import type { Finding, FindingState, Page, PageOptions, SuppressionFilter, TrackerRepository } from "../repository.js";
 import { publicFinding, publicVulnerability } from "./projects.js";
 
 interface SearchPage {
@@ -87,16 +87,22 @@ export function createPortfolioService(repository: TrackerRepository) {
       if (!await repository.getPackage(purl)) throw new NotFound("Component not found");
       const projectIds = await repository.projectsForPurl(purl);
       const projects = [];
-      const vulnIds = new Set<string>();
+      const findings = new Map<string, Finding>();
       for (const id of projectIds) {
         const project = await repository.getProject(id);
         if (!project) continue;
         projects.push({ id, name: project.name, version: project.version });
-        for (const finding of await repository.findingsForPurl(id, purl)) vulnIds.add(finding.vulnId);
+        for (const finding of await repository.findingsForPurl(id, purl)) {
+          const current = findings.get(finding.vulnId);
+          if (!current || (finding.state === "open" && current.state === "resolved") ||
+              (finding.state === current.state && !current.fixedVersion && finding.fixedVersion)) {
+            findings.set(finding.vulnId, finding);
+          }
+        }
       }
-      const vulnerabilities = await mapInBatches([...vulnIds], 10, async (id) => {
+      const vulnerabilities = await mapInBatches([...findings.values()], 10, async ({ vulnId: id, fixedVersion }) => {
         const vulnerability = await repository.getVulnerability(id);
-        return { id, severity: vulnerability?.severity ?? "UNKNOWN", summary: vulnerability?.summary };
+        return { id, severity: vulnerability?.severity ?? "UNKNOWN", summary: vulnerability?.summary, fixedVersion };
       });
       return { purl, ...parts, projects, vulnerabilities };
     },

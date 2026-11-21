@@ -488,7 +488,7 @@ export function createDynamoRepository(
           ":open": "open", ":resolved": "resolved", ":suppressed": suppressed, ":at": finding.updatedAt,
           ":severity": finding.severity, ":aliases": finding.aliases,
         };
-        for (const field of ["summary", "cvssScore", "pendingNotification"] as const) {
+        for (const field of ["summary", "cvssScore", "fixedVersion", "pendingNotification"] as const) {
           if (finding[field] === undefined) {
             remove.push(field);
           } else {
@@ -523,11 +523,11 @@ export function createDynamoRepository(
         }
       });
     },
-    async updateFindingDetails(finding, { severity, cvssScore, summary, aliases }) {
+    async updateFindingDetails(finding, { severity, cvssScore, summary, aliases, fixedVersion }) {
       const set = ["severity = :severity", "#aliases = :aliases"];
       const remove: string[] = [];
       const values: Item = { ":open": "open", ":severity": severity, ":aliases": aliases };
-      for (const [field, value] of Object.entries({ cvssScore, summary })) {
+      for (const [field, value] of Object.entries({ cvssScore, summary, fixedVersion })) {
         if (value === undefined) remove.push(field);
         else {
           set.push(`${field} = :${field}`);
@@ -671,6 +671,7 @@ export function createDynamoRepository(
       // Keep the alias marker when refreshing the cached OSV record.
       const attributes = {
         published: undefined, summary: undefined, cvssScore: undefined, cvssV3Score: undefined, cvssV4Score: undefined,
+        affectedRanges: undefined,
         ...vulnerability, GSI1PK: "VULNS", GSI1SK: `${vulnerability.published ?? vulnerability.modified}#${vulnerability.id}`,
       };
       const set: string[] = [];

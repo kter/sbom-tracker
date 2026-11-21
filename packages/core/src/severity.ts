@@ -2,8 +2,8 @@ import { cvss3BaseScore, cvssSeverity } from "./cvss.js";
 import { cvss4BaseScore } from "./cvss4.js";
 import type { OsvVulnerability } from "./types.js";
 
-// Bump when scoring changes. Cache entries without a version used v3-only scoring (version 1).
-export const SCORING_VERSION = 2;
+// Cache format version for scoring and stored OSV fields. Unversioned entries are version 1.
+export const SCORING_VERSION = 3;
 
 export const SEVERITY_LEVELS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"] as const;
 export type SeverityLevel = typeof SEVERITY_LEVELS[number];

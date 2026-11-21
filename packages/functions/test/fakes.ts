@@ -138,13 +138,14 @@ export function memory() {
       storeFinding(existing ? { ...finding, analysis: existing.analysis, analysisRevision: existing.analysisRevision } : finding);
       return true;
     },
-    async updateFindingDetails(finding, { severity, cvssScore, summary, aliases }) {
+    async updateFindingDetails(finding, { severity, cvssScore, summary, aliases, fixedVersion }) {
       const key = findingId(finding.projectId, finding.purl, finding.vulnId);
       const existing = findings.get(key);
       if (existing?.state === "open") {
-        const updated = { ...existing, severity, cvssScore, summary, aliases };
+        const updated = { ...existing, severity, cvssScore, summary, aliases, fixedVersion };
         if (cvssScore === undefined) delete updated.cvssScore;
         if (summary === undefined) delete updated.summary;
+        if (fixedVersion === undefined) delete updated.fixedVersion;
         findings.set(key, updated);
       }
     },

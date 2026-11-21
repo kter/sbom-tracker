@@ -1,4 +1,4 @@
-import type { Analysis, BomComponent, FindingKey, OsvVulnerability, SeverityLevel } from "@sbom-tracker/core";
+import type { AffectedRange, Analysis, BomComponent, FindingKey, OsvVulnerability, SeverityLevel } from "@sbom-tracker/core";
 
 export interface Project {
   id: string;
@@ -22,6 +22,7 @@ export interface Finding extends FindingKey {
   state: FindingState;
   severity: SeverityLevel;
   cvssScore?: number;
+  fixedVersion?: string;
   summary?: string;
   aliases: string[];
   firstSeenAt: string;
@@ -56,6 +57,7 @@ export interface Vulnerability {
   cvssV3Score?: number;
   cvssV4Score?: number;
   scoringVersion: number;
+  affectedRanges?: AffectedRange[];
   references: NonNullable<OsvVulnerability["references"]>;
   fetchedAt: string;
 }
@@ -95,7 +97,7 @@ export interface TrackerRepository {
   findingsForPurl(projectId: string, purl: string): Promise<Finding[]>;
   projectsForVulnerability(id: string): Promise<string[]>;
   openFinding(finding: Finding, previous: Finding | undefined): Promise<boolean>;
-  updateFindingDetails(finding: Finding, update: Pick<Finding, "severity" | "cvssScore" | "summary" | "aliases">): Promise<void>;
+  updateFindingDetails(finding: Finding, update: Pick<Finding, "severity" | "cvssScore" | "summary" | "aliases" | "fixedVersion">): Promise<void>;
   setFindingState(finding: Finding, state: FindingState, updatedAt: string): Promise<boolean>;
   supersedeFinding(finding: Finding, canonical: Finding, timestamp: string): Promise<boolean>;
   finishAliasMerges(projectId: string, purl: string): Promise<void>;

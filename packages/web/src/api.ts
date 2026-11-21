@@ -59,6 +59,7 @@ export interface Finding extends RankedFinding {
   vulnId: string;
   aliases: string[];
   summary?: string;
+  fixedVersion?: string;
   firstSeenAt: string;
   updatedAt: string;
   state: FindingState;
@@ -90,7 +91,7 @@ export interface PortfolioComponent {
 
 export interface ComponentDetail extends Omit<PortfolioComponent, "lastCheckedAt"> {
   projects: Pick<Project, "id" | "name" | "version">[];
-  vulnerabilities: Pick<Vulnerability, "id" | "severity" | "summary">[];
+  vulnerabilities: (Pick<Vulnerability, "id" | "severity" | "summary"> & Pick<Finding, "fixedVersion">)[];
 }
 
 export interface PortfolioFinding extends Finding {

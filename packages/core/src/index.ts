@@ -1,3 +1,4 @@
+export * from "./affected-ranges.js";
 export * from "./aliases.js";
 export * from "./analysis.js";
 export * from "./cvss.js";
@@ -8,3 +9,4 @@ export * from "./purl.js";
 export * from "./sbom.js";
 export * from "./severity.js";
 export * from "./types.js";
+export * from "./versions.js";
