@@ -1,5 +1,5 @@
 import type { APIGatewayProxyEventV2, SQSEvent } from "aws-lambda";
-import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
+import { analysisChangeComments, DEFAULT_ANALYSIS } from "@sbom-tracker/core";
 import { Conflict, NotFound } from "../src/errors.js";
 import type {
   AuditEntry, Finding, Page, PageOptions, Project, ProjectComponent, TrackedPackage, TrackerRepository, Vulnerability,
@@ -15,7 +15,7 @@ export function project(id = "p1"): Project {
 export function finding(overrides: Partial<Finding> = {}): Finding {
   return {
     projectId: "p1", purl: "pkg:npm/library@1", vulnId: "OSV-1", state: "open", severity: "HIGH",
-    firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS, ...overrides,
+    aliases: [], firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS, ...overrides,
   };
 }
 
@@ -138,12 +138,13 @@ export function memory() {
       storeFinding(existing ? { ...finding, analysis: existing.analysis, analysisRevision: existing.analysisRevision } : finding);
       return true;
     },
-    async updateFindingSeverity(finding, { severity, cvssScore }) {
+    async updateFindingDetails(finding, { severity, cvssScore, summary, aliases }) {
       const key = findingId(finding.projectId, finding.purl, finding.vulnId);
       const existing = findings.get(key);
       if (existing?.state === "open") {
-        const updated = { ...existing, severity, cvssScore };
+        const updated = { ...existing, severity, cvssScore, summary, aliases };
         if (cvssScore === undefined) delete updated.cvssScore;
+        if (summary === undefined) delete updated.summary;
         findings.set(key, updated);
       }
     },
@@ -162,6 +163,34 @@ export function memory() {
       }
     },
     async listAuditTrail(id, { purl, vulnId }) { return [...(auditTrails.get(findingId(id, purl, vulnId)) ?? [])]; },
+    async supersedeFinding(finding, canonical, timestamp) {
+      const key = findingId(finding.projectId, finding.purl, finding.vulnId);
+      const canonicalKey = findingId(canonical.projectId, canonical.purl, canonical.vulnId);
+      if (finding !== findings.get(key) || canonical !== findings.get(canonicalKey)) return false;
+      const entries = auditTrails.get(key) ?? [];
+      const hasAnalysis = analysisChangeComments(DEFAULT_ANALYSIS, finding.analysis).length > 0;
+      if (hasAnalysis || entries.length) {
+        const carry = analysisChangeComments(DEFAULT_ANALYSIS, canonical.analysis).length === 0;
+        const analysis = carry ? finding.analysis : canonical.analysis;
+        const at = new Date(Math.max(Date.parse(timestamp), Date.parse(canonical.updatedAt),
+          canonical.analysisRevision ? Date.parse(canonical.analysisRevision) + 1 : 0,
+          ...entries.map((entry) => Date.parse(entry.timestamp) + 1))).toISOString();
+        const updated = { ...canonical, analysis, updatedAt: at, analysisRevision: at };
+        if (analysis.suppressed) delete updated.pendingNotification;
+        storeFinding(updated);
+        auditTrails.set(canonicalKey, [...(auditTrails.get(canonicalKey) ?? []), ...(carry ? entries : []), {
+          timestamp: at, commenter: "system",
+          comment: carry ? `Merged from ${finding.vulnId} (alias of ${canonical.vulnId})`
+            : `Alias ${finding.vulnId} merged; its analysis was not carried over`,
+        }]);
+      }
+      const owner = projects.get(finding.projectId);
+      if (owner && finding.state === "open" && !finding.analysis.suppressed) owner.openFindingCount--;
+      findings.delete(key);
+      auditTrails.delete(key);
+      return true;
+    },
+    async finishAliasMerges() {},
     async writeAnalysis(finding, analysis, { timestamp, commenter, comments }) {
       const key = findingId(finding.projectId, finding.purl, finding.vulnId);
       const existing = findings.get(key);
@@ -189,12 +218,21 @@ export function memory() {
       const old = vulnerabilities.get(value.id);
       if (old && (old.modified > value.modified ||
           (old.modified === value.modified && (old.scoringVersion ?? 1) >= value.scoringVersion))) return false;
-      vulnerabilities.set(value.id, value);
+      vulnerabilities.set(value.id, { ...value, canonicalId: old?.canonicalId, groupedAliases: old?.groupedAliases });
       return true;
+    },
+    async markVulnerabilityAlias(id, canonicalId) {
+      const value = vulnerabilities.get(id);
+      if (value) vulnerabilities.set(id, { ...value, canonicalId });
+    },
+    async addVulnerabilityAliases(id, aliases) {
+      const value = vulnerabilities.get(id);
+      if (value) vulnerabilities.set(id, { ...value, groupedAliases: [...new Set([...(value.groupedAliases ?? []), ...aliases])] });
     },
     async listVulnerabilities(options) {
       const key = ({ published, modified, id }: CachedVulnerability) => `${published ?? modified}#${id}`;
-      return page([...vulnerabilities.values()].sort((a, b) => key(b).localeCompare(key(a))).map(vulnerabilityRecord), options);
+      return page([...vulnerabilities.values()].filter((item) => !item.canonicalId)
+        .sort((a, b) => key(b).localeCompare(key(a))).map(vulnerabilityRecord), options);
     },
   };
 

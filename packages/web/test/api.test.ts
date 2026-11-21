@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { DEFAULT_ANALYSIS } from "../../core/src/analysis";
 import { changedAnalysis } from "../src/analysis";
 import { ApiError, createApiClient, UnauthorizedError } from "../src/api";
@@ -14,6 +14,23 @@ function setup(getIdToken: () => string | undefined = () => token) {
 }
 
 describe("UI API requests", () => {
+  it("exposes aliases on finding responses and canonical IDs on vulnerability details", async () => {
+    const { api, fetcher } = setup();
+    fetcher.mockResolvedValueOnce(Response.json({ items: [{ aliases: ["PYSEC-1"] }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ aliases: ["PYSEC-1"] }], total: 1 }))
+      .mockResolvedValueOnce(Response.json({ id: "PYSEC-1", canonicalId: "GHSA-1" }));
+
+    const results = await api.listFindings("p1", { state: "open", suppressed: "false" });
+    const groups = await api.listPortfolioFindings({ groupBy: "vulnerability", limit: 10, offset: 0 });
+    const vulnerability = await api.getVulnerability("PYSEC-1");
+    expectTypeOf<(typeof results.items)[number]["aliases"]>().toEqualTypeOf<string[]>();
+    expectTypeOf<(typeof groups.items)[number]["aliases"]>().toEqualTypeOf<string[]>();
+    expectTypeOf<typeof vulnerability.canonicalId>().toEqualTypeOf<string | undefined>();
+    expect(results.items[0]?.aliases).toEqual(["PYSEC-1"]);
+    expect(groups.items[0]?.aliases).toEqual(["PYSEC-1"]);
+    expect(vulnerability.canonicalId).toBe("GHSA-1");
+  });
+
   it("lists projects with a cursor, limit, abort signal, and bearer ID token", async () => {
     const { api, fetcher } = setup();
     const page = { items: [], nextToken: "next+=" };

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
+import type { Finding } from "../src/repository.js";
 import { ingest } from "../src/services/ingest.js";
 import { memory, now, project, sqs, timestamp } from "./fakes.js";
 
@@ -38,10 +39,10 @@ describe("ingest", () => {
     ], []);
     const write = vi.spyOn(db.repository, "writeComponents");
     db.packages.set(kept, { purl: kept, lastCheckedAt: "2026-10-01T00:00:00.000Z" });
-    const finding = {
+    const finding: Finding = {
       projectId: "project space", purl: removed, vulnId: "OSV-1",
-      state: "open", severity: "HIGH", firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS,
-    } as const;
+      state: "open", severity: "HIGH", aliases: [], firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS,
+    };
     db.storeFinding(finding);
     const review = { ...DEFAULT_ANALYSIS, state: "FALSE_POSITIVE", suppressed: true } as const;
     db.storeFinding({ ...finding, vulnId: "OSV-2", analysis: review });
@@ -100,7 +101,7 @@ describe("ingest", () => {
     await db.repository.writeComponents("p1", [{ key: removed, purl: removed, name: "old", licenses: [] }], []);
     db.storeFinding({
       projectId: "p1", purl: removed, vulnId: "OSV-1",
-      state: "open", severity: "HIGH", firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS,
+      state: "open", severity: "HIGH", aliases: [], firstSeenAt: timestamp, updatedAt: timestamp, analysis: DEFAULT_ANALYSIS,
     });
     vi.spyOn(db.repository, "setFindingState").mockRejectedValueOnce(new Error("transient error"));
     const dependencies = { repository: db.repository, readSbom: async () => bom([]), send: vi.fn(), ...clock, id };

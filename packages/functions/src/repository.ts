@@ -23,6 +23,7 @@ export interface Finding extends FindingKey {
   severity: SeverityLevel;
   cvssScore?: number;
   summary?: string;
+  aliases: string[];
   firstSeenAt: string;
   updatedAt: string;
   analysis: Analysis;
@@ -43,6 +44,8 @@ export interface TrackedPackage {
 
 export interface Vulnerability {
   id: string;
+  canonicalId?: string;
+  groupedAliases?: string[];
   modified: string;
   published?: string;
   summary?: string;
@@ -92,8 +95,10 @@ export interface TrackerRepository {
   findingsForPurl(projectId: string, purl: string): Promise<Finding[]>;
   projectsForVulnerability(id: string): Promise<string[]>;
   openFinding(finding: Finding, previous: Finding | undefined): Promise<boolean>;
-  updateFindingSeverity(finding: Finding, update: Pick<Finding, "severity" | "cvssScore">): Promise<void>;
+  updateFindingDetails(finding: Finding, update: Pick<Finding, "severity" | "cvssScore" | "summary" | "aliases">): Promise<void>;
   setFindingState(finding: Finding, state: FindingState, updatedAt: string): Promise<boolean>;
+  supersedeFinding(finding: Finding, canonical: Finding, timestamp: string): Promise<boolean>;
+  finishAliasMerges(projectId: string, purl: string): Promise<void>;
   clearFindingNotification(finding: Finding, pendingNotification: string): Promise<void>;
   listAuditTrail(projectId: string, key: FindingKey): Promise<AuditEntry[]>;
   writeAnalysis(finding: Finding, analysis: Analysis, audit: {
@@ -107,6 +112,8 @@ export interface TrackerRepository {
 
   getVulnerability(id: string): Promise<Vulnerability | undefined>;
   cacheVulnerability(vulnerability: Vulnerability): Promise<boolean>;
+  markVulnerabilityAlias(id: string, canonicalId: string): Promise<void>;
+  addVulnerabilityAliases(id: string, aliases: string[]): Promise<void>;
   listVulnerabilities(page: PageOptions): Promise<Page<Vulnerability>>;
 }
 

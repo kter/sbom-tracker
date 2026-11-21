@@ -1,3 +1,4 @@
+export * from "./aliases.js";
 export * from "./analysis.js";
 export * from "./cvss.js";
 export * from "./cvss4.js";

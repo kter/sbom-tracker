@@ -2,15 +2,15 @@ import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
-  BatchWriteCommand, DynamoDBDocumentClient, GetCommand,
+  BatchWriteCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand,
   PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import type {
   BatchWriteCommandInput, BatchWriteCommandOutput, GetCommandOutput, QueryCommandInput,
   QueryCommandOutput, TransactWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
-import { DEFAULT_ANALYSIS } from "@sbom-tracker/core";
-import type { FindingKey } from "@sbom-tracker/core";
+import { analysisChangeComments, DEFAULT_ANALYSIS } from "@sbom-tracker/core";
+import type { Analysis, FindingKey } from "@sbom-tracker/core";
 import { BadRequest, Conflict, NotFound } from "../errors.js";
 import { allItems, InvalidPageToken } from "../repository.js";
 import type {
@@ -18,7 +18,7 @@ import type {
   SuppressionFilter, TrackedPackage, TrackerRepository, Vulnerability,
 } from "../repository.js";
 
-type Command = BatchWriteCommand | GetCommand | PutCommand |
+type Command = BatchWriteCommand | DeleteCommand | GetCommand | PutCommand |
   QueryCommand | TransactWriteCommand | UpdateCommand;
 type Result = Pick<GetCommandOutput, "Item"> &
   Pick<QueryCommandOutput, "Items" | "LastEvaluatedKey"> &
@@ -43,6 +43,12 @@ const findingKey = (projectId: string, { purl, vulnId }: FindingKey) => ({
   PK: projectPk(projectId), SK: findingPrefix(purl) + vulnId,
 });
 const auditPrefix = ({ purl, vulnId }: FindingKey) => `AUDIT#${purl}#${vulnId}#`;
+const mergeKey = (projectId: string, purl: string) => ({ PK: projectPk(projectId), SK: `MERGE#${purl}` });
+
+interface AliasMerge extends FindingKey {
+  mergeId: string;
+  canonicalId?: string;
+}
 
 function record<T>({ PK, SK, GSI1PK, GSI1SK, ...attributes }: Item): T {
   return attributes as T;
@@ -52,14 +58,15 @@ function projectRecord({ ingestLeaseToken, ingestLeaseUntil, ...item }: Item): P
   return record<Project>(item);
 }
 
-function vulnerabilityRecord(item: Item): Vulnerability {
+function vulnerabilityRecord({ groupedAliases, ...item }: Item): Vulnerability {
   const { scoringVersion = 1, ...attributes } = record<Vulnerability>(item);
-  return { ...attributes, scoringVersion };
+  return { ...attributes, scoringVersion, ...(groupedAliases ? { groupedAliases: [...groupedAliases] } : {}) };
 }
 
-function findingRecord({ analysisState, analysisJustification, analysisResponse, analysisDetails, suppressed, ...item }: Item): Finding {
+function findingRecord({ aliases = [], analysisState, analysisJustification, analysisResponse, analysisDetails, suppressed, ...item }: Item): Finding {
   return {
-    ...record<Omit<Finding, "projectId" | "analysis">>(item),
+    ...record<Omit<Finding, "projectId" | "analysis" | "aliases">>(item),
+    aliases,
     projectId: String(item.PK).slice("PROJECT#".length),
     analysis: {
       state: analysisState ?? DEFAULT_ANALYSIS.state,
@@ -84,6 +91,7 @@ interface Query {
   state?: FindingState;
   suppressed?: SuppressionFilter;
   newestFirst?: boolean;
+  canonicalOnly?: boolean;
 }
 
 function decodeToken(token: string, { partition, index, prefix, before }: Query): Item {
@@ -125,7 +133,7 @@ export function createDynamoRepository(
   }
 
   async function queryPage(query: Query, { limit = 50, nextToken }: PageOptions): Promise<Page<Item>> {
-    const { partition, index, keysOnly, prefix, before, state, suppressed, newestFirst } = query;
+    const { partition, index, keysOnly, prefix, before, state, suppressed, newestFirst, canonicalOnly } = query;
     const partitionKey = index ? "GSI1PK" : "PK";
     const input: QueryCommandInput = {
       TableName: tableName,
@@ -155,6 +163,7 @@ export function createDynamoRepository(
       filters.push(suppressionCondition(suppressed === "true"));
       values[":suppressed"] = suppressed === "true";
     }
+    if (canonicalOnly) filters.push("attribute_not_exists(canonicalId)");
     if (filters.length) input.FilterExpression = filters.join(" AND ");
 
     let startKey = nextToken === undefined ? undefined : decodeToken(nextToken, query);
@@ -179,7 +188,7 @@ export function createDynamoRepository(
   }
 
   async function writeIf(
-    command: PutCommand | TransactWriteCommand | UpdateCommand, retryTransactionConflicts = true,
+    command: DeleteCommand | PutCommand | TransactWriteCommand | UpdateCommand, retryTransactionConflicts = true,
     onCancellation?: (reasons: { Code?: string }[]) => void,
   ) {
     for (let retry = 0; ; retry++) {
@@ -228,6 +237,87 @@ export function createDynamoRepository(
     return { ConditionCheck: {
       TableName: tableName, Key: meta(projectPk(projectId)), ConditionExpression: "attribute_exists(PK)",
     } };
+  }
+
+  function noAliasMerge(key: ReturnType<typeof mergeKey>): Transaction[number] {
+    return { ConditionCheck: { TableName: tableName, Key: key, ConditionExpression: "attribute_not_exists(PK)" } };
+  }
+
+  function analysisGuard(finding: Finding) {
+    return {
+      TableName: tableName, Key: findingKey(finding.projectId, finding),
+      ConditionExpression: "#state = :state AND updatedAt = :previousAt AND " +
+        (finding.analysisRevision === undefined ? "attribute_not_exists(analysisRevision)" : "analysisRevision = :revision"),
+      ExpressionAttributeNames: { "#state": "state" },
+      ExpressionAttributeValues: {
+        ":state": finding.state, ":previousAt": finding.updatedAt,
+        ...(finding.analysisRevision === undefined ? {} : { ":revision": finding.analysisRevision }),
+      },
+    };
+  }
+
+  function analysisUpdate(finding: Finding, analysis: Analysis, timestamp: string): Transaction[number] {
+    const guard = analysisGuard(finding);
+    const remove: string[] = [];
+    if (analysis.details === undefined) remove.push("analysisDetails");
+    if (analysis.suppressed && !finding.analysis.suppressed) remove.push("pendingNotification");
+    return { Update: {
+      ...guard,
+      UpdateExpression: "SET analysisState = :analysisState, analysisJustification = :justification, " +
+        "analysisResponse = :response, suppressed = :suppressed, analysisRevision = :at, updatedAt = :at" +
+        (analysis.details === undefined ? "" : ", analysisDetails = :details") +
+        (remove.length ? ` REMOVE ${remove.join(", ")}` : ""),
+      ExpressionAttributeValues: {
+        ...guard.ExpressionAttributeValues, ":at": timestamp,
+        ":analysisState": analysis.state, ":justification": analysis.justification,
+        ":response": analysis.response, ":suppressed": analysis.suppressed,
+        ...(analysis.details === undefined ? {} : { ":details": analysis.details }),
+      },
+    } };
+  }
+
+  function auditPut(finding: Finding, entry: AuditEntry, suffix: string): Transaction[number] {
+    const SK = `${auditPrefix(finding)}${entry.timestamp}#${suffix}`;
+    if (Buffer.byteLength(SK) > 1024) throw new BadRequest("Finding key is too long to record an audit entry");
+    return { Put: {
+      TableName: tableName,
+      Item: { PK: projectPk(finding.projectId), SK, ...entry },
+      ConditionExpression: "attribute_not_exists(PK)",
+    } };
+  }
+
+  function auditItems(PK: string, key: FindingKey) {
+    const prefix = auditPrefix(key);
+    return allItems((page) => queryPage({ partition: PK, prefix }, page));
+  }
+
+  function copiedAuditItem(item: Item, merge: AliasMerge, canonicalId: string) {
+    const prefix = `${auditPrefix({ purl: merge.purl, vulnId: canonicalId })}${item.timestamp}#`;
+    const available = 1024 - Buffer.byteLength(prefix);
+    if (available < 8) throw new BadRequest("Finding key is too long to record an audit entry");
+    const suffix = String(item.SK).slice(String(item.SK).lastIndexOf("#") + 1);
+    // Keep suffixes ordered within an original batch. Stable keys make every copy retryable.
+    const namespace = createHash("sha256").update(merge.mergeId).digest("hex").slice(0, Math.min(24, available - 8));
+    return { ...item, SK: prefix + namespace + suffix.slice(-(available - namespace.length)) };
+  }
+
+  async function finishAliasMerge(key: { PK: string; SK: string }, merge: AliasMerge) {
+    // The transaction removed the source finding, so its audit items are stable.
+    // Finish all copies before deleting any source entries.
+    const audit: Item[] = [];
+    for await (const item of auditItems(key.PK, merge)) audit.push(item);
+    if ((await get(key))?.mergeId !== merge.mergeId) return;
+    const { canonicalId } = merge;
+    if (canonicalId !== undefined) {
+      const prefix = auditPrefix(merge);
+      await batchWrite(audit.filter((item) => String(item.SK).startsWith(`${prefix}${item.timestamp}#`))
+        .map((item) => ({ PutRequest: { Item: copiedAuditItem(item, merge, canonicalId) } })));
+    }
+    await batchWrite(audit.map(({ PK, SK }) => ({ DeleteRequest: { Key: { PK, SK } } })));
+    await writeIf(new DeleteCommand({
+      TableName: tableName, Key: key, ConditionExpression: "mergeId = :mergeId",
+      ExpressionAttributeValues: { ":mergeId": merge.mergeId },
+    }));
   }
 
   return {
@@ -392,11 +482,11 @@ export function createDynamoRepository(
       ];
       const suppressed = previous?.analysis.suppressed ?? analysis.suppressed;
       if (previous) {
-        const set = ["#state = :open", "updatedAt = :at", "severity = :severity"];
+        const set = ["#state = :open", "updatedAt = :at", "severity = :severity", "#aliases = :aliases"];
         const remove: string[] = [];
         const values: Item = {
           ":open": "open", ":resolved": "resolved", ":suppressed": suppressed, ":at": finding.updatedAt,
-          ":severity": finding.severity,
+          ":severity": finding.severity, ":aliases": finding.aliases,
         };
         for (const field of ["summary", "cvssScore", "pendingNotification"] as const) {
           if (finding[field] === undefined) {
@@ -410,7 +500,7 @@ export function createDynamoRepository(
           TableName: tableName, Key: key,
           ConditionExpression: `#state = :resolved AND ${suppressionCondition(suppressed)}`,
           UpdateExpression: `SET ${set.join(", ")}${remove.length ? ` REMOVE ${remove.join(", ")}` : ""}`,
-          ExpressionAttributeNames: { "#state": "state" },
+          ExpressionAttributeNames: { "#state": "state", "#aliases": "aliases" },
           ExpressionAttributeValues: values,
         } });
       } else {
@@ -426,19 +516,30 @@ export function createDynamoRepository(
       }
       if (!suppressed) actions.push(findingCountUpdate(projectId, 1));
       else if (!previous) actions.push(projectExists(projectId));
-      return writeIf(new TransactWriteCommand({ TransactItems: actions }));
+      actions.push(noAliasMerge(mergeKey(projectId, finding.purl)));
+      return writeIf(new TransactWriteCommand({ TransactItems: actions }), true, (reasons) => {
+        if (reasons[actions.length - 1]?.Code === "ConditionalCheckFailed") {
+          throw new Error("Finding alias merge is still in progress");
+        }
+      });
     },
-    async updateFindingSeverity(finding, { severity, cvssScore }) {
-      const scoreUpdate = cvssScore === undefined ? " REMOVE cvssScore" : ", cvssScore = :cvssScore";
+    async updateFindingDetails(finding, { severity, cvssScore, summary, aliases }) {
+      const set = ["severity = :severity", "#aliases = :aliases"];
+      const remove: string[] = [];
+      const values: Item = { ":open": "open", ":severity": severity, ":aliases": aliases };
+      for (const [field, value] of Object.entries({ cvssScore, summary })) {
+        if (value === undefined) remove.push(field);
+        else {
+          set.push(`${field} = :${field}`);
+          values[`:${field}`] = value;
+        }
+      }
       await writeIf(new UpdateCommand({
         TableName: tableName, Key: findingKey(finding.projectId, finding),
         ConditionExpression: "#state = :open",
-        UpdateExpression: `SET severity = :severity${scoreUpdate}`,
-        ExpressionAttributeNames: { "#state": "state" },
-        ExpressionAttributeValues: {
-          ":open": "open", ":severity": severity,
-          ...(cvssScore === undefined ? {} : { ":cvssScore": cvssScore }),
-        },
+        UpdateExpression: `SET ${set.join(", ")}${remove.length ? ` REMOVE ${remove.join(", ")}` : ""}`,
+        ExpressionAttributeNames: { "#state": "state", "#aliases": "aliases" },
+        ExpressionAttributeValues: values,
       }));
     },
     setFindingState(finding, state, updatedAt) {
@@ -468,44 +569,68 @@ export function createDynamoRepository(
     async listAuditTrail(projectId, key) {
       const prefix = auditPrefix(key);
       const trail: AuditEntry[] = [];
-      for await (const item of allItems((page) => queryPage({ partition: projectPk(projectId), prefix }, page))) {
+      for await (const item of auditItems(projectPk(projectId), key)) {
         if (String(item.SK).startsWith(`${prefix}${item.timestamp}#`)) trail.push(record<AuditEntry>(item));
       }
       return trail;
     },
+    async supersedeFinding(finding, canonical, timestamp) {
+      const { projectId, purl, vulnId } = finding;
+      const PK = projectPk(projectId);
+      const audit: Item[] = [];
+      for await (const item of auditItems(PK, finding)) audit.push(item);
+      const hasAnalysis = analysisChangeComments(DEFAULT_ANALYSIS, finding.analysis).length > 0;
+      const carry = analysisChangeComments(DEFAULT_ANALYSIS, canonical.analysis).length === 0;
+      const analysis = carry ? finding.analysis : canonical.analysis;
+      const actions: Transaction = [{ Delete: analysisGuard(finding) }];
+
+      if (hasAnalysis || audit.length) {
+        // Include historical entries in the canonical revision, even if their timestamps are ahead of this scan.
+        let revision = Math.max(Date.parse(timestamp), Date.parse(canonical.updatedAt),
+          canonical.analysisRevision ? Date.parse(canonical.analysisRevision) + 1 : 0);
+        for (const item of audit) revision = Math.max(revision, (Date.parse(item.timestamp) || 0) + 1);
+        const auditAt = new Date(revision).toISOString();
+        actions.push(analysisUpdate(canonical, analysis, auditAt), auditPut(canonical, {
+          timestamp: auditAt, commenter: "system",
+          comment: carry ? `Merged from ${vulnId} (alias of ${canonical.vulnId})`
+            : `Alias ${vulnId} merged; its analysis was not carried over`,
+        }, randomBytes(4).toString("hex")));
+      } else {
+        actions.push({ ConditionCheck: analysisGuard(canonical) });
+      }
+
+      const removedOpenFinding = finding.state === "open" && !finding.analysis.suppressed;
+      const suppressedCanonical = canonical.state === "open" && !canonical.analysis.suppressed && analysis.suppressed;
+      const delta = -Number(removedOpenFinding) - Number(suppressedCanonical);
+      actions.push(delta ? findingCountUpdate(projectId, delta) : projectExists(projectId));
+
+      const key = mergeKey(projectId, purl);
+      const merge: AliasMerge = {
+        purl, vulnId, mergeId: randomBytes(8).toString("hex"), ...(carry ? { canonicalId: canonical.vulnId } : {}),
+      };
+      if (audit.length) actions.push({ Put: {
+        TableName: tableName, Item: { ...key, ...merge }, ConditionExpression: "attribute_not_exists(PK)",
+      } });
+      else actions.push(noAliasMerge(key));
+      const committed = await writeIf(new TransactWriteCommand({ TransactItems: actions }));
+      if (committed && audit.length) await finishAliasMerge(key, merge);
+      return committed;
+    },
+    async finishAliasMerges(projectId, purl) {
+      const key = mergeKey(projectId, purl);
+      const merge = await get(key);
+      if (merge) await finishAliasMerge(key, record<AliasMerge>(merge));
+    },
     writeAnalysis(finding, analysis, { timestamp, commenter, comments }) {
       const prefix = `${auditPrefix(finding)}${timestamp}#`;
       if (Buffer.byteLength(prefix) + 8 > 1024) throw new BadRequest("Finding key is too long to record an audit entry");
-      const remove: string[] = [];
-      if (analysis.details === undefined) remove.push("analysisDetails");
-      if (analysis.suppressed && !finding.analysis.suppressed) remove.push("pendingNotification");
-      const actions: Transaction = [{ Update: {
-        TableName: tableName, Key: findingKey(finding.projectId, finding),
-        ConditionExpression: "#state = :state AND updatedAt = :previousAt AND " +
-          (finding.analysisRevision === undefined ? "attribute_not_exists(analysisRevision)" : "analysisRevision = :revision"),
-        UpdateExpression: "SET analysisState = :analysisState, analysisJustification = :justification, " +
-          "analysisResponse = :response, suppressed = :suppressed, analysisRevision = :at, updatedAt = :at" +
-          (analysis.details === undefined ? "" : ", analysisDetails = :details") +
-          (remove.length ? ` REMOVE ${remove.join(", ")}` : ""),
-        ExpressionAttributeNames: { "#state": "state" },
-        ExpressionAttributeValues: {
-          ":state": finding.state, ":previousAt": finding.updatedAt, ":at": timestamp,
-          ...(finding.analysisRevision === undefined ? {} : { ":revision": finding.analysisRevision }),
-          ":analysisState": analysis.state, ":justification": analysis.justification,
-          ":response": analysis.response, ":suppressed": analysis.suppressed,
-          ...(analysis.details === undefined ? {} : { ":details": analysis.details }),
-        },
-      } }];
+      const actions: Transaction = [analysisUpdate(finding, analysis, timestamp)];
       // The timestamp is shared by this transaction's comments. Order the suffixes so
       // DynamoDB returns the comments in the order they were produced.
       const suffixes = new Set<string>();
       while (suffixes.size < comments.length) suffixes.add(randomBytes(4).toString("hex"));
       for (const [index, suffix] of [...suffixes].sort().entries()) {
-        actions.push({ Put: {
-          TableName: tableName,
-          Item: { PK: projectPk(finding.projectId), SK: prefix + suffix, timestamp, commenter, comment: comments[index] },
-          ConditionExpression: "attribute_not_exists(PK)",
-        } });
+        actions.push(auditPut(finding, { timestamp, commenter, comment: comments[index]! }, suffix));
       }
       if (finding.state === "open" && finding.analysis.suppressed !== analysis.suppressed) {
         actions.push(findingCountUpdate(finding.projectId, analysis.suppressed ? -1 : 1));
@@ -539,23 +664,50 @@ export function createDynamoRepository(
       const item = await get(meta(vulnPk(id)));
       return item && vulnerabilityRecord(item);
     },
-    cacheVulnerability(vulnerability) {
+    cacheVulnerability({ canonicalId, groupedAliases, ...vulnerability }) {
       const olderScoringVersion = vulnerability.scoringVersion > 1
         ? "attribute_not_exists(#scoringVersion) OR #scoringVersion < :scoringVersion"
         : "#scoringVersion < :scoringVersion";
-      return writeIf(new PutCommand({
-        TableName: tableName, Item: {
-          ...vulnerability, ...meta(vulnPk(vulnerability.id)),
-          GSI1PK: "VULNS", GSI1SK: `${vulnerability.published ?? vulnerability.modified}#${vulnerability.id}`,
-        },
+      // Keep the alias marker when refreshing the cached OSV record.
+      const attributes = {
+        published: undefined, summary: undefined, cvssScore: undefined, cvssV3Score: undefined, cvssV4Score: undefined,
+        ...vulnerability, GSI1PK: "VULNS", GSI1SK: `${vulnerability.published ?? vulnerability.modified}#${vulnerability.id}`,
+      };
+      const set: string[] = [];
+      const remove: string[] = [];
+      const names: Record<string, string> = {};
+      const values: Item = {};
+      for (const [name, value] of Object.entries(attributes)) {
+        names[`#${name}`] = name;
+        if (value === undefined) remove.push(`#${name}`);
+        else {
+          set.push(`#${name} = :${name}`);
+          values[`:${name}`] = value;
+        }
+      }
+      return writeIf(new UpdateCommand({
+        TableName: tableName, Key: meta(vulnPk(vulnerability.id)),
+        UpdateExpression: `SET ${set.join(", ")}${remove.length ? ` REMOVE ${remove.join(", ")}` : ""}`,
         ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified OR " +
           `(#modified = :modified AND (${olderScoringVersion}))`,
-        ExpressionAttributeNames: { "#modified": "modified", "#scoringVersion": "scoringVersion" },
-        ExpressionAttributeValues: { ":modified": vulnerability.modified, ":scoringVersion": vulnerability.scoringVersion },
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      }));
+    },
+    async markVulnerabilityAlias(id, canonicalId) {
+      await writeIf(new UpdateCommand({
+        TableName: tableName, Key: meta(vulnPk(id)), ConditionExpression: "attribute_exists(PK)",
+        UpdateExpression: "SET canonicalId = :canonicalId", ExpressionAttributeValues: { ":canonicalId": canonicalId },
+      }));
+    },
+    async addVulnerabilityAliases(id, aliases) {
+      await writeIf(new UpdateCommand({
+        TableName: tableName, Key: meta(vulnPk(id)), ConditionExpression: "attribute_exists(PK)",
+        UpdateExpression: "ADD groupedAliases :aliases", ExpressionAttributeValues: { ":aliases": new Set(aliases) },
       }));
     },
     listVulnerabilities: (page) => mappedPage(
-      { partition: "VULNS", index: true, newestFirst: true }, page, vulnerabilityRecord,
+      { partition: "VULNS", index: true, newestFirst: true, canonicalOnly: true }, page, vulnerabilityRecord,
     ),
   };
 }

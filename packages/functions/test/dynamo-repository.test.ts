@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { BatchWriteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { BatchWriteCommand, DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { DEFAULT_ANALYSIS, SCORING_VERSION } from "@sbom-tracker/core";
 import { describe, expect, it, vi } from "vitest";
 import { createDynamoRepository } from "../src/adapters/dynamo-repository.js";
@@ -12,7 +12,7 @@ import { project, timestamp } from "./fakes.js";
 const purl = "pkg:npm/%40scope/lib@1";
 const finding: Finding = {
   projectId: "p1", purl, vulnId: "OSV-1", state: "open", severity: "HIGH", firstSeenAt: timestamp,
-  updatedAt: timestamp, pendingNotification: "pending-1", analysis: DEFAULT_ANALYSIS,
+  aliases: [], updatedAt: timestamp, pendingNotification: "pending-1", analysis: DEFAULT_ANALYSIS,
 };
 const findingKey = { PK: "PROJECT#p1", SK: `FINDING#${purl}#OSV-1` };
 const conditional = Object.assign(new Error("Condition failed"), { name: "ConditionalCheckFailedException" });
@@ -323,6 +323,7 @@ describe("DynamoRepository", () => {
         ConditionExpression: "attribute_not_exists(PK)",
       } },
       { Update: { Key: { PK: "PROJECT#p1", SK: "META" }, ExpressionAttributeValues: { ":delta": 1 } } },
+      { ConditionCheck: { Key: { PK: "PROJECT#p1", SK: `MERGE#${purl}` }, ConditionExpression: "attribute_not_exists(PK)" } },
     ] });
     const open = { ...finding, summary: "New summary", cvssScore: 7.8 };
     expect(await repository.openFinding(open, { ...finding, state: "resolved" })).toBe(true);
@@ -331,11 +332,11 @@ describe("DynamoRepository", () => {
     expect(reopened.input.TransactItems?.[1]).toEqual({ Update: {
       TableName: "Tracker", Key: findingKey,
       ConditionExpression: "#state = :resolved AND (attribute_not_exists(suppressed) OR suppressed = :suppressed)",
-      UpdateExpression: "SET #state = :open, updatedAt = :at, severity = :severity, summary = :summary, cvssScore = :cvssScore, pendingNotification = :pendingNotification",
-      ExpressionAttributeNames: { "#state": "state" },
+      UpdateExpression: "SET #state = :open, updatedAt = :at, severity = :severity, #aliases = :aliases, summary = :summary, cvssScore = :cvssScore, pendingNotification = :pendingNotification",
+      ExpressionAttributeNames: { "#state": "state", "#aliases": "aliases" },
       ExpressionAttributeValues: {
         ":resolved": "resolved", ":open": "open", ":suppressed": false, ":at": timestamp, ":severity": "HIGH",
-        ":summary": "New summary", ":cvssScore": 7.8, ":pendingNotification": "pending-1",
+        ":summary": "New summary", ":cvssScore": 7.8, ":pendingNotification": "pending-1", ":aliases": [],
       },
     } });
     expect(reopened.input.TransactItems?.[2]?.Update?.ExpressionAttributeValues).toEqual({ ":delta": 1 });
@@ -360,8 +361,9 @@ describe("DynamoRepository", () => {
         { ConditionCheck: { Key: { PK: "PROJECT#p1", SK: `COMP#${purl}` } } },
         { Update: {
           Key: findingKey, ConditionExpression: "#state = :resolved AND suppressed = :suppressed",
-          UpdateExpression: "SET #state = :open, updatedAt = :at, severity = :severity REMOVE summary, cvssScore, pendingNotification",
+          UpdateExpression: "SET #state = :open, updatedAt = :at, severity = :severity, #aliases = :aliases REMOVE summary, cvssScore, pendingNotification",
         } },
+        { ConditionCheck: { Key: { PK: "PROJECT#p1", SK: `MERGE#${purl}` } } },
       ],
     });
     expect(await repository.setFindingState(suppressed, "resolved", timestamp)).toBe(true);
@@ -439,6 +441,78 @@ describe("DynamoRepository", () => {
     });
   });
 
+  it("deletes a default alias and decrements the count only for an open unsuppressed finding", async () => {
+    const { send, repository } = setup();
+    const canonical = { ...finding, vulnId: "GHSA-1" };
+    expect(await repository.supersedeFinding(finding, canonical, timestamp)).toBe(true);
+    expect(send.mock.calls[1]?.[0].input).toMatchObject({ TransactItems: [
+      { Delete: {
+        Key: findingKey,
+        ConditionExpression: "#state = :state AND updatedAt = :previousAt AND attribute_not_exists(analysisRevision)",
+      } },
+      { ConditionCheck: { Key: { ...findingKey, SK: `FINDING#${purl}#GHSA-1` } } },
+      { Update: { Key: projectKey, ExpressionAttributeValues: { ":delta": -1 } } },
+      { ConditionCheck: { Key: { ...findingKey, SK: `MERGE#${purl}` } } },
+    ] });
+    expect(await repository.supersedeFinding({ ...finding, state: "resolved" }, canonical, timestamp)).toBe(true);
+    expect(send.mock.calls[3]?.[0].input).toHaveProperty("TransactItems.2.ConditionCheck.Key", projectKey);
+    expect(send.mock.calls.every(([command]) => !(command instanceof BatchWriteCommand))).toBe(true);
+  });
+
+  it("resumes a committed audit merge with stable copy keys and 25-item batches", async () => {
+    const { send, repository } = setup();
+    const oldAt = "2026-10-01T00:00:00.000Z";
+    const analysis = {
+      state: "NOT_AFFECTED", justification: "CODE_NOT_PRESENT", response: "UPDATE", details: "Reviewed", suppressed: true,
+    } as const;
+    const old = { ...finding, analysis, analysisRevision: oldAt, updatedAt: oldAt };
+    const canonical = { ...finding, vulnId: "GHSA-1" };
+    const sourceItems = Array.from({ length: 26 }, (_, index) => ({
+      PK: findingKey.PK, SK: `AUDIT#${purl}#${old.vulnId}#${oldAt}#${index.toString(16).padStart(8, "0")}`,
+      timestamp: oldAt, commenter: "reviewer", comment: `Note ${index}`,
+    }));
+
+    let marker: Record<string, unknown> | undefined;
+    let batches = 0;
+    send.mockImplementation(async (command) => {
+      if (command instanceof QueryCommand) return { Items: sourceItems };
+      if (command instanceof GetCommand) return { Item: marker };
+      if (command instanceof TransactWriteCommand) marker = command.input.TransactItems?.[4]?.Put?.Item;
+      if (command instanceof BatchWriteCommand && ++batches === 2) throw new Error("Interrupted");
+      return {};
+    });
+
+    await expect(repository.supersedeFinding(old, canonical, timestamp)).rejects.toThrow("Interrupted");
+    expect(send.mock.calls[1]?.[0].input).toMatchObject({ TransactItems: [
+      { Delete: { Key: findingKey, ExpressionAttributeValues: { ":revision": oldAt } } },
+      { Update: {
+        Key: { ...findingKey, SK: `FINDING#${purl}#GHSA-1` },
+        UpdateExpression: expect.stringContaining("REMOVE pendingNotification"),
+        ExpressionAttributeValues: {
+          ":analysisState": analysis.state, ":justification": analysis.justification, ":response": analysis.response,
+          ":details": analysis.details, ":suppressed": true, ":at": timestamp,
+        },
+      } },
+      { Put: { Item: { commenter: "system", comment: "Merged from OSV-1 (alias of GHSA-1)" } } },
+      { Update: { Key: projectKey, ExpressionAttributeValues: { ":delta": -1 } } },
+      { Put: { Item: { SK: `MERGE#${purl}`, purl, vulnId: old.vulnId, canonicalId: canonical.vulnId } } },
+    ] });
+    await repository.finishAliasMerges("p1", purl);
+    const batchInputs = send.mock.calls.flatMap(([command]) =>
+      command instanceof BatchWriteCommand ? [command.input.RequestItems!.Tracker!] : []);
+    expect(batchInputs.map((batch) => batch.length)).toEqual([25, 1, 25, 1, 25, 1]);
+    expect(batchInputs[2]).toEqual(batchInputs[0]);
+    expect(batchInputs[3]).toEqual(batchInputs[1]);
+    expect(batchInputs[2]?.[0]?.PutRequest?.Item).toMatchObject({
+      SK: expect.stringContaining(`AUDIT#${purl}#GHSA-1#${oldAt}#`),
+      timestamp: oldAt, commenter: "reviewer", comment: "Note 0",
+    });
+    expect(batchInputs.slice(-2).flat()).toEqual(sourceItems.map(({ PK, SK }) => ({ DeleteRequest: { Key: { PK, SK } } })));
+    expect(send.mock.calls.at(-1)?.[0]).toBeInstanceOf(DeleteCommand);
+    expect(send.mock.calls.at(-1)?.[0].input).toMatchObject({ Key: { ...findingKey, SK: `MERGE#${purl}` } });
+    expect(send.mock.calls.filter(([command]) => command instanceof TransactWriteCommand)).toHaveLength(1);
+  });
+
   it("rejects writes whose required audit sort key exceeds DynamoDB's size limit", async () => {
     const { repository, send } = setup();
     const audit = { timestamp, commenter: "reviewer", comments: ["Reviewed"] };
@@ -485,25 +559,27 @@ describe("DynamoRepository", () => {
     });
   });
 
-  it("updates or removes the score and changes severity only while the finding is open", async () => {
+  it("updates finding details only while the finding is open", async () => {
     const { send, repository } = setup();
-    await repository.updateFindingSeverity(finding, { severity: "MEDIUM", cvssScore: 0 });
+    await repository.updateFindingDetails(finding, { severity: "MEDIUM", cvssScore: 0, summary: "Example", aliases: ["CVE-1"] });
     expect(send.mock.calls[0]?.[0]).toBeInstanceOf(UpdateCommand);
     expect(send.mock.calls[0]?.[0].input).toEqual({
       TableName: "Tracker", Key: findingKey, ConditionExpression: "#state = :open",
-      UpdateExpression: "SET severity = :severity, cvssScore = :cvssScore",
-      ExpressionAttributeNames: { "#state": "state" },
-      ExpressionAttributeValues: { ":open": "open", ":severity": "MEDIUM", ":cvssScore": 0 },
+      UpdateExpression: "SET severity = :severity, #aliases = :aliases, cvssScore = :cvssScore, summary = :summary",
+      ExpressionAttributeNames: { "#state": "state", "#aliases": "aliases" },
+      ExpressionAttributeValues: {
+        ":open": "open", ":severity": "MEDIUM", ":cvssScore": 0, ":summary": "Example", ":aliases": ["CVE-1"],
+      },
     });
 
     send.mockRejectedValueOnce(conditional);
-    await repository.updateFindingSeverity(finding, { severity: "UNKNOWN" });
+    await repository.updateFindingDetails(finding, { severity: "UNKNOWN", aliases: [] });
     expect(send.mock.calls[1]?.[0]).toBeInstanceOf(UpdateCommand);
     expect(send.mock.calls[1]?.[0].input).toEqual({
       TableName: "Tracker", Key: findingKey, ConditionExpression: "#state = :open",
-      UpdateExpression: "SET severity = :severity REMOVE cvssScore",
-      ExpressionAttributeNames: { "#state": "state" },
-      ExpressionAttributeValues: { ":open": "open", ":severity": "UNKNOWN" },
+      UpdateExpression: "SET severity = :severity, #aliases = :aliases REMOVE cvssScore, summary",
+      ExpressionAttributeNames: { "#state": "state", "#aliases": "aliases" },
+      ExpressionAttributeValues: { ":open": "open", ":severity": "UNKNOWN", ":aliases": [] },
     });
     expect(send).toHaveBeenCalledTimes(2);
   });
@@ -519,14 +595,15 @@ describe("DynamoRepository", () => {
 
     const upgraded = { ...legacy, cvssScore: 7.9, cvssV3Score: 9.8, cvssV4Score: 7.9, scoringVersion: SCORING_VERSION };
     expect(await repository.cacheVulnerability(upgraded)).toBe(true);
-    expect(send.mock.calls[1]?.[0]).toBeInstanceOf(PutCommand);
-    expect(send.mock.calls[1]?.[0].input).toEqual({
-      TableName: "Tracker", Item: { ...key, ...upgraded },
+    expect(send.mock.calls[1]?.[0]).toBeInstanceOf(UpdateCommand);
+    expect(send.mock.calls[1]?.[0].input).toMatchObject({
+      TableName: "Tracker", Key: { PK: key.PK, SK: key.SK },
       ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified OR " +
         "(#modified = :modified AND (attribute_not_exists(#scoringVersion) OR #scoringVersion < :scoringVersion))",
       ExpressionAttributeNames: { "#modified": "modified", "#scoringVersion": "scoringVersion" },
       ExpressionAttributeValues: { ":modified": timestamp, ":scoringVersion": SCORING_VERSION },
     });
+    expect(send.mock.calls[1]?.[0].input).not.toHaveProperty("ExpressionAttributeNames.#canonicalId");
     await repository.cacheVulnerability({ ...legacy, scoringVersion: 1 });
     expect(send.mock.calls[2]?.[0].input).toMatchObject({
       ConditionExpression: "attribute_not_exists(PK) OR #modified < :modified OR " +
@@ -544,16 +621,42 @@ describe("DynamoRepository", () => {
     const value = { ...vulnerability, aliases: [], cvssVectors: [], references: [] };
     const key = { PK: "VULN#OSV-1", SK: "META", GSI1PK: "VULNS", GSI1SK: `${published}#OSV-1` };
     await repository.cacheVulnerability(value);
-    expect(send.mock.calls[0]?.[0].input).toMatchObject({ Item: { ...value, ...key } });
+    expect(send.mock.calls[0]?.[0].input).toMatchObject({
+      Key: { PK: key.PK, SK: key.SK },
+      ExpressionAttributeValues: { ":GSI1PK": "VULNS", ":GSI1SK": key.GSI1SK, ":published": published },
+    });
     send.mockResolvedValueOnce({ Items: [{ ...value, ...key }], LastEvaluatedKey: key });
     const first = await repository.listVulnerabilities({ limit: 1 });
     expect(first.items).toEqual([value]);
     expect(send.mock.calls[1]?.[0].input).toMatchObject({
       IndexName: "GSI1", KeyConditionExpression: "GSI1PK = :partition", ScanIndexForward: false,
+      FilterExpression: "attribute_not_exists(canonicalId)",
       ExpressionAttributeValues: { ":partition": "VULNS" }, Limit: 1,
     });
     await repository.listVulnerabilities({ nextToken: first.nextToken });
     expect(send.mock.calls[2]?.[0].input).toMatchObject({ ExclusiveStartKey: key });
     await expect(repository.listPackages(undefined, { nextToken: first.nextToken })).rejects.toBeInstanceOf(InvalidPageToken);
+  });
+
+  it("marks a cache item as an alias and continues listing past a filtered alias", async () => {
+    const { send, repository } = setup();
+    const aliasKey = { PK: "VULN#PYSEC-1", SK: "META" };
+    const alias = { id: "PYSEC-1", modified: timestamp, canonicalId: "GHSA-1", aliases: [], scoringVersion: SCORING_VERSION };
+    await repository.markVulnerabilityAlias("PYSEC-1", "GHSA-1");
+    expect(send.mock.calls[0]?.[0].input).toMatchObject({
+      Key: aliasKey, ConditionExpression: "attribute_exists(PK)",
+      UpdateExpression: "SET canonicalId = :canonicalId", ExpressionAttributeValues: { ":canonicalId": "GHSA-1" },
+    });
+    const cursor = { ...aliasKey, GSI1PK: "VULNS", GSI1SK: `${timestamp}#PYSEC-1` };
+    send.mockResolvedValueOnce({ Item: { ...aliasKey, ...alias } })
+      .mockResolvedValueOnce({ LastEvaluatedKey: cursor })
+      .mockResolvedValueOnce({ Items: [{ id: "GHSA-1", aliases: [], groupedAliases: new Set(["PYSEC-1"]) }] });
+    expect(await repository.getVulnerability("PYSEC-1")).toEqual(alias);
+    expect(await repository.listVulnerabilities({ limit: 1 })).toMatchObject({
+      items: [{ id: "GHSA-1", groupedAliases: ["PYSEC-1"] }],
+    });
+    expect(send.mock.calls[3]?.[0].input).toMatchObject({
+      FilterExpression: "attribute_not_exists(canonicalId)", ExclusiveStartKey: cursor,
+    });
   });
 });

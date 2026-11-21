@@ -1,5 +1,7 @@
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
-import { DEFAULT_ANALYSIS, deriveSeverity, diffFindings, hasVersion, normalizePurl, SCORING_VERSION } from "@sbom-tracker/core";
+import {
+  DEFAULT_ANALYSIS, deriveSeverity, diffFindings, groupAliases, hasVersion, normalizePurl, SCORING_VERSION, SEVERITY_LEVELS,
+} from "@sbom-tracker/core";
 import type { OsvClient } from "@sbom-tracker/core";
 import type { Finding, TrackerRepository, Vulnerability } from "../repository.js";
 import { processBatch } from "./queue.js";
@@ -16,6 +18,15 @@ interface PendingNotification {
   finding: Finding;
   token: string;
   messageIds: Set<string>;
+}
+
+function notificationKey({ projectId, purl, vulnId }: Pick<Finding, "projectId" | "purl" | "vulnId">) {
+  return JSON.stringify([projectId, purl, vulnId]);
+}
+
+function compareScores(a: Vulnerability, b: Vulnerability): number {
+  return (b.cvssScore ?? -1) - (a.cvssScore ?? -1) ||
+    SEVERITY_LEVELS.indexOf(a.severity) - SEVERITY_LEVELS.indexOf(b.severity);
 }
 
 function readPurls(body: string): string[] {
@@ -55,6 +66,8 @@ export async function analyze(
       vulnerability = {
         id: vulnId, modified: details.modified, published: details.published, summary: details.summary, aliases: details.aliases ?? [],
         severity: level, ...cvss, scoringVersion: SCORING_VERSION, references: details.references ?? [], fetchedAt: timestamp,
+        canonicalId: vulnerability?.canonicalId,
+        groupedAliases: vulnerability?.groupedAliases,
       };
       if (!await repository.cacheVulnerability(vulnerability)) {
         vulnerability = await repository.getVulnerability(vulnId);
@@ -69,7 +82,7 @@ export async function analyze(
 
   const failures = await processBatch(event, async ({ body, messageId }) => {
     function rememberNotification(finding: Finding) {
-      const key = JSON.stringify([finding.projectId, finding.purl, finding.vulnId]);
+      const key = notificationKey(finding);
       if (finding.analysis.suppressed) {
         pending.delete(key);
         return;
@@ -87,24 +100,61 @@ export async function analyze(
     const timestamp = now().toISOString();
 
     for (const purl of purls) {
-      const current = [];
+      const records = new Map<string, Vulnerability>();
       for (const vulnId of new Set(currentByPurl.get(purl))) {
-        const vulnerability = await getVulnerability(vulnId, timestamp);
-        current.push({ purl, vulnId, severity: vulnerability.severity, cvssScore: vulnerability.cvssScore, summary: vulnerability.summary });
+        records.set(vulnId, await getVulnerability(vulnId, timestamp));
+      }
+      const groups = groupAliases([...records.values()]);
+      const nonCanonical = new Set<string>();
+      const current = [];
+      for (const { canonicalId, memberIds, aliases } of groups) {
+        const members = memberIds.map((memberId) => records.get(memberId)!);
+        const canonical = records.get(canonicalId)!;
+        const { severity, cvssScore } = canonical.severity === "UNKNOWN"
+          ? [...members].sort(compareScores)[0]! : canonical;
+        const summary = members.find((member) => member.summary)?.summary;
+        current.push({ purl, vulnId: canonicalId, severity, cvssScore, summary, aliases });
+        // Keep searchable aliases separate from the raw OSV links used to group each purl.
+        const knownAliases = new Set([...canonical.aliases, ...(canonical.groupedAliases ?? [])]);
+        const missingAliases = aliases.filter((alias) => !knownAliases.has(alias));
+        if (missingAliases.length) {
+          await repository.addVulnerabilityAliases(canonicalId, missingAliases);
+          vulnerabilities.set(canonicalId, { ...canonical, groupedAliases: [...(canonical.groupedAliases ?? []), ...missingAliases] });
+        }
+        for (const member of members.slice(1)) {
+          nonCanonical.add(member.id);
+          if (member.canonicalId !== canonicalId) {
+            await repository.markVulnerabilityAlias(member.id, canonicalId);
+            vulnerabilities.set(member.id, { ...member, canonicalId });
+          }
+        }
       }
       const detailsById = new Map(current.map((item) => [item.vulnId, item]));
 
       for (const projectId of await repository.projectsForPurl(purl)) {
+        await repository.finishAliasMerges(projectId, purl);
         const previous = await repository.findingsForPurl(projectId, purl);
         const previousById = new Map(previous.map((finding) => [finding.vulnId, finding]));
-        for (const finding of previous) rememberNotification(finding);
-        const { added, resolved, unchanged } = diffFindings(previous.filter((f) => f.state === "open"), current);
+        const merges = new Map<string, Finding[]>();
+        for (const { canonicalId, memberIds } of groups) {
+          const superseded = memberIds.slice(1).flatMap((memberId) => previousById.get(memberId) ?? []);
+          if (superseded.length) merges.set(canonicalId, superseded);
+        }
+        for (const vulnId of nonCanonical) pending.delete(notificationKey({ projectId, purl, vulnId }));
+        for (const finding of previous) {
+          if (merges.has(finding.vulnId)) pending.delete(notificationKey(finding));
+          else if (!nonCanonical.has(finding.vulnId)) rememberNotification(finding);
+        }
+        const { added, resolved, unchanged } = diffFindings(
+          previous.filter((f) => f.state === "open" && !nonCanonical.has(f.vulnId)), current,
+        );
 
         for (const { vulnId } of unchanged) {
           const finding = previousById.get(vulnId)!;
-          const { severity, cvssScore } = detailsById.get(vulnId)!;
-          if (finding.severity !== severity || finding.cvssScore !== cvssScore) {
-            await repository.updateFindingSeverity(finding, { severity, cvssScore });
+          const { severity, cvssScore, summary, aliases } = detailsById.get(vulnId)!;
+          if (finding.severity !== severity || finding.cvssScore !== cvssScore || finding.summary !== summary ||
+              finding.aliases.length !== aliases.length || finding.aliases.some((alias, index) => alias !== aliases[index])) {
+            await repository.updateFindingDetails(finding, { severity, cvssScore, summary, aliases });
           }
         }
 
@@ -117,7 +167,7 @@ export async function analyze(
             updatedAt: timestamp, analysis, pendingNotification: analysis.suppressed ? undefined : id(),
           };
           if (await repository.openFinding(finding, prior)) {
-            rememberNotification(finding);
+            if (!merges.has(vulnId)) rememberNotification(finding);
           } else if (prior) {
             const latest = await repository.getFinding(projectId, finding);
             if (latest?.analysis.suppressed) rememberNotification(latest);
@@ -133,6 +183,17 @@ export async function analyze(
             if (latest?.analysis.suppressed) rememberNotification(latest);
             if (latest?.state === "open") throw new Error("Finding changed during analysis");
           }
+        }
+        for (const [vulnId, superseded] of merges) {
+          const key = { purl, vulnId };
+          for (const old of superseded) {
+            const canonical = await repository.getFinding(projectId, key);
+            if (!canonical || !await repository.supersedeFinding(old, canonical, timestamp)) {
+              throw new Error("Finding changed during alias merge");
+            }
+          }
+          const canonical = await repository.getFinding(projectId, key);
+          if (canonical) rememberNotification(canonical);
         }
       }
       await repository.markPackageChecked(purl, timestamp);

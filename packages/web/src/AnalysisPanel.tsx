@@ -84,6 +84,7 @@ export function AnalysisPanel({ api, finding: selected, onSaved, onDismiss }: {
           <SeverityBadge severity={finding.severity} cvssScore={finding.cvssScore} />
           <span className={`badge state-${finding.state}`}>{enumLabel(finding.state)}</span>
         </div>
+        {!!finding.aliases?.length && <p className="muted finding-aliases">Aliases: {finding.aliases.join(", ")}</p>}
         <code className="purl">{finding.purl}</code>
         {loading && <p className="muted" role="status">Loading analysis…</p>}
         <ErrorMessage message={error} />
