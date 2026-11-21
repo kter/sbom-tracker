@@ -273,34 +273,39 @@ describe("API handler", () => {
 
   it("routes portfolio queries and rejects invalid filters, pagination and component IDs", async () => {
     const { db, handler } = await api();
-    const value = finding({ cvssScore: 7.8, aliases: ["PYSEC-1"] });
+    const value = finding({ cvssScore: 7.8, aliases: ["PYSEC-1"], fixedVersion: "1.2.6" });
     db.projects.set("p1", project());
     db.storeFinding(value);
     db.packages.set(value.purl, { purl: value.purl });
+    await db.repository.writeComponents("p1", [{ purl: value.purl, key: value.purl, name: "library", licenses: [] }], []);
     db.vulnerabilities.set(value.vulnId, {
       id: value.vulnId, modified: timestamp, severity: "HIGH", cvssScore: 7.8, cvssV3Score: 8.8, cvssV4Score: 7.8,
-      cvssVectors: [], aliases: value.aliases, references: [], fetchedAt: timestamp, scoringVersion: 2,
+      cvssVectors: [], aliases: value.aliases, references: [], fetchedAt: timestamp, scoringVersion: 3,
+      affectedRanges: [{ purl: "pkg:npm/library", type: "SEMVER", events: [{ introduced: "0" }, { fixed: "1.2.6" }] }],
     });
     db.vulnerabilities.set("PYSEC-1", { ...db.vulnerabilities.get(value.vulnId)!, id: "PYSEC-1", canonicalId: value.vulnId });
     const get = (path: string, queryStringParameters: Record<string, string> = {}) =>
       handler(http("GET", path, { queryStringParameters }));
     expect(JSON.parse((await get("/ui/components", { q: "LIBRARY", limit: "1" })).body!))
       .toMatchObject({ items: [{ purl: value.purl, name: "library" }] });
-    expect(JSON.parse((await get("/ui/component", { purl: value.purl })).body!)).toMatchObject({ purl: value.purl });
+    expect(JSON.parse((await get("/ui/component", { purl: value.purl })).body!))
+      .toMatchObject({ purl: value.purl, vulnerabilities: [{ id: value.vulnId, fixedVersion: "1.2.6" }] });
     expect(await get("/ui/component")).toMatchObject({ statusCode: 400 });
     expect(await get("/ui/component", { purl: "pkg:npm/missing@1" })).toMatchObject({ statusCode: 404 });
     expect(JSON.parse((await get("/ui/vulnerabilities", { q: "osv", severity: "HIGH" })).body!))
       .toMatchObject({ items: [{ id: value.vulnId, cvssScore: 7.8, cvssV3Score: 8.8, cvssV4Score: 7.8, affectedProjectCount: 1 }] });
     const vulnerabilities = JSON.parse((await get("/ui/vulnerabilities")).body!);
     expect(vulnerabilities.items.map(({ id }: { id: string }) => id)).toEqual([value.vulnId]);
+    expect(vulnerabilities.items[0]).not.toHaveProperty("affectedRanges");
     expect(JSON.parse((await get("/ui/vulns/PYSEC-1")).body!))
       .toMatchObject({ id: "PYSEC-1", canonicalId: value.vulnId });
     expect(JSON.parse((await get("/ui/projects/p1/findings")).body!))
-      .toMatchObject({ items: [{ vulnId: value.vulnId, aliases: value.aliases }] });
+      .toMatchObject({ items: [{ vulnId: value.vulnId, aliases: value.aliases, fixedVersion: "1.2.6" }] });
     expect(JSON.parse((await get("/ui/findings")).body!))
-      .toMatchObject({ items: [{ vulnId: value.vulnId, aliases: value.aliases }] });
-    expect(JSON.parse((await get("/ui/findings", { groupBy: "vulnerability", state: "all", suppressed: "all" })).body!))
-      .toMatchObject({ items: [{ vulnId: value.vulnId, aliases: value.aliases, projectCount: 1 }], total: 1 });
+      .toMatchObject({ items: [{ vulnId: value.vulnId, aliases: value.aliases, fixedVersion: "1.2.6" }] });
+    const grouped = JSON.parse((await get("/ui/findings", { groupBy: "vulnerability", state: "all", suppressed: "all" })).body!);
+    expect(grouped).toMatchObject({ items: [{ vulnId: value.vulnId, aliases: value.aliases, projectCount: 1 }], total: 1 });
+    expect(grouped.items[0]).not.toHaveProperty("fixedVersion");
     expect(JSON.parse((await get("/ui/findings", { offset: "1" })).body!)).toEqual({ items: [], total: 1 });
 
     expect(await get("/ui/components", { limit: "0" })).toMatchObject({ statusCode: 400 });

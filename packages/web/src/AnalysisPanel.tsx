@@ -83,6 +83,7 @@ export function AnalysisPanel({ api, finding: selected, onSaved, onDismiss }: {
           <Link href={vulnerabilityHref(finding.vulnId)}>{finding.vulnId}</Link>
           <SeverityBadge severity={finding.severity} cvssScore={finding.cvssScore} />
           <span className={`badge state-${finding.state}`}>{enumLabel(finding.state)}</span>
+          {finding.fixedVersion && <span>Fixed in {finding.fixedVersion}</span>}
         </div>
         {!!finding.aliases?.length && <p className="muted finding-aliases">Aliases: {finding.aliases.join(", ")}</p>}
         <code className="purl">{finding.purl}</code>

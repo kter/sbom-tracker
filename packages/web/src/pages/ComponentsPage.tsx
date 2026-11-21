@@ -66,6 +66,7 @@ export function ComponentPage({ api, purl }: { api: Api; purl: string }) {
               <div className="heading-line">
                 <Link href={vulnerabilityHref(vulnerability.id)}>{vulnerability.id}</Link>
                 <SeverityBadge severity={vulnerability.severity} />
+                {vulnerability.fixedVersion && <span>Fixed in {vulnerability.fixedVersion}</span>}
               </div>
               {vulnerability.summary && <p className="muted">{vulnerability.summary}</p>}
             </li>)}

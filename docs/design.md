@@ -74,7 +74,8 @@ Lambda (analyze) ── 新規・再オープンの finding ──> SNS topic（
 - バージョンを持たない purl は照合しない
 - 重大度は OSV の `database_specific.severity`（GHSA）を優先する。なければ CVSS のベクトルから基本スコアを計算して重大度を決め、どちらもなければ `UNKNOWN` とする。スコアは v4.0 を優先し、なければ v3.x を使う。Finding にも写し、並べ替えに使う
 - v4.0 の計算は FIRST の公式計算機（cvss-v4-calculator、BSD-2-Clause）の移植で、丸めも FIRST に合わせる。脅威・環境の評価項目は無視し、基本スコア（CVSS-B）だけを出す
-- 計算方法を変えたら `SCORING_VERSION` を上げる。解析のとき、古い版で計算されたキャッシュは OSV から取り直して計算し直し、open の Finding の重大度とスコアも更新する。移行スクリプトは要らない
+- OSV の影響範囲から導入済みのバージョンに対応する最小の修正版を求め、Finding の `fixedVersion` に保存して、画面と通知メールに表示する
+- スコアの計算方法や保存する OSV の項目を変えたら、キャッシュ形式の版を示す `SCORING_VERSION` を上げる。日次の再スキャンで古いキャッシュを OSV から取り直し、open の Finding を更新する
 
 ## API
 

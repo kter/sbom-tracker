@@ -48,8 +48,8 @@ describe("portfolio components", () => {
     for (const id of ["p1", "p2", "stale"]) {
       await db.repository.writeComponents(id, [{ key: npm, purl: npm, name: "library", licenses: [] }], []);
     }
-    db.storeFinding(finding({ purl: npm }));
-    db.storeFinding(finding({ purl: npm, projectId: "p2" }));
+    db.storeFinding(finding({ purl: npm, state: "resolved", fixedVersion: "3" }));
+    db.storeFinding(finding({ purl: npm, projectId: "p2", fixedVersion: "2" }));
     db.storeFinding(finding({ purl: npm, projectId: "p2", vulnId: "OSV-2", state: "resolved" }));
     db.storeFinding(finding({ purl: pypi, vulnId: "OSV-3" }));
     db.vulnerabilities.set("OSV-1", cached("OSV-1", { summary: "From the cache", severity: "CRITICAL" }));
@@ -58,7 +58,10 @@ describe("portfolio components", () => {
     expect(result).toEqual({
       purl: npm, type: "npm", namespace: "@scope", name: "library", version: "1",
       projects: [{ id: "p1", name: "Application", version: "1" }, { id: "p2", name: "Worker", version: "2" }],
-      vulnerabilities: [{ id: "OSV-1", severity: "CRITICAL", summary: "From the cache" }, { id: "OSV-2", severity: "LOW" }],
+      vulnerabilities: [
+        { id: "OSV-1", severity: "CRITICAL", summary: "From the cache", fixedVersion: "2" },
+        { id: "OSV-2", severity: "LOW" },
+      ],
     });
   });
 });

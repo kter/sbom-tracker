@@ -7,6 +7,15 @@ const webUrl = "https://sbom-tracker.dev.devtools.site";
 const projects = new Map([["p1", { name: "whiskey", version: "1.0" }]]);
 
 describe("formatFindingsNotification", () => {
+  it("puts the fixed version directly after the purl when available", () => {
+    const { body } = formatFindingsNotification([
+      finding({ purl: "pkg:npm/minimist@1.2.0", fixedVersion: "1.2.6", summary: "First summary" }),
+      finding({ vulnId: "OSV-2", purl: "pkg:pypi/pillow@12.2.0", summary: "Second summary" }),
+    ], projects);
+    expect(body).toContain("    pkg:npm/minimist@1.2.0\n    Fixed in: 1.2.6\n    First summary");
+    expect(body).toContain("    pkg:pypi/pillow@12.2.0\n    Second summary");
+    expect(body.match(/Fixed in:/g)).toHaveLength(1);
+  });
   it("names the project and uses singular or plural finding counts", () => {
     const high = finding();
     const single = formatFindingsNotification([high], projects);

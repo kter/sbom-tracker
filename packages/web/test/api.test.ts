@@ -106,11 +106,13 @@ describe("UI API requests", () => {
     const { api, fetcher } = setup();
     const purl = "pkg:npm/%40example/a@1.0.0?x=a+b#dist";
     const page = { items: [], nextToken: "next=" };
-    const component = { purl, type: "npm", name: "a", projects: [], vulnerabilities: [] };
+    const component = { purl, type: "npm", name: "a", projects: [], vulnerabilities: [{ id: "OSV-1", severity: "HIGH", fixedVersion: "2" }] };
     fetcher.mockResolvedValueOnce(Response.json(page)).mockResolvedValueOnce(Response.json(component)).mockResolvedValueOnce(Response.json(page));
 
     await expect(api.listComponents({ q: "foo + bar", limit: 12, nextToken: "cursor/=" })).resolves.toEqual(page);
-    await expect(api.getComponent(purl)).resolves.toEqual(component);
+    const detail = await api.getComponent(purl);
+    expectTypeOf<(typeof detail.vulnerabilities)[number]["fixedVersion"]>().toEqualTypeOf<string | undefined>();
+    expect(detail).toEqual(component);
     await expect(api.listVulnerabilities({ severity: "HIGH", q: "CVE:1", nextToken: "next+" })).resolves.toEqual(page);
 
     expect(fetcher.mock.calls.map(([url, init]) => [url, init?.method, init?.body])).toEqual([

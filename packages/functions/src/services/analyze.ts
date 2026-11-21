@@ -1,6 +1,7 @@
 import type { SQSBatchResponse, SQSEvent } from "aws-lambda";
 import {
-  DEFAULT_ANALYSIS, deriveSeverity, diffFindings, groupAliases, hasVersion, normalizePurl, SCORING_VERSION, SEVERITY_LEVELS,
+  DEFAULT_ANALYSIS, deriveSeverity, diffFindings, extractAffectedRanges, fixedVersionFor, groupAliases, hasVersion,
+  normalizePurl, SCORING_VERSION, SEVERITY_LEVELS,
 } from "@sbom-tracker/core";
 import type { OsvClient } from "@sbom-tracker/core";
 import type { Finding, Project, TrackerRepository, Vulnerability } from "../repository.js";
@@ -54,12 +55,12 @@ export async function analyze(
   async function getVulnerability(vulnId: string, timestamp: string) {
     let vulnerability = vulnerabilities.get(vulnId) ?? await repository.getVulnerability(vulnId);
     if (!vulnerability || vulnerability.scoringVersion < SCORING_VERSION) {
-      // The cache stores the derived level, so refetch to recover GHSA's source severity.
       const details = await osv.getVulnerability(vulnId);
       const { level, ...cvss } = deriveSeverity(details);
       vulnerability = {
         id: vulnId, modified: details.modified, published: details.published, summary: details.summary, aliases: details.aliases ?? [],
         severity: level, ...cvss, scoringVersion: SCORING_VERSION, references: details.references ?? [], fetchedAt: timestamp,
+        affectedRanges: extractAffectedRanges(details.affected),
         canonicalId: vulnerability?.canonicalId,
         groupedAliases: vulnerability?.groupedAliases,
       };
@@ -107,7 +108,12 @@ export async function analyze(
         const { severity, cvssScore } = canonical.severity === "UNKNOWN"
           ? [...members].sort(compareScores)[0]! : canonical;
         const summary = members.find((member) => member.summary)?.summary;
-        current.push({ purl, vulnId: canonicalId, severity, cvssScore, summary, aliases });
+        let fixedVersion: string | undefined;
+        for (const member of members) {
+          fixedVersion = fixedVersionFor(member.affectedRanges, purl);
+          if (fixedVersion !== undefined) break;
+        }
+        current.push({ purl, vulnId: canonicalId, severity, cvssScore, summary, aliases, fixedVersion });
         // Keep searchable aliases separate from the raw OSV links used to group each purl.
         const knownAliases = new Set([...canonical.aliases, ...(canonical.groupedAliases ?? [])]);
         const missingAliases = aliases.filter((alias) => !knownAliases.has(alias));
@@ -145,10 +151,12 @@ export async function analyze(
 
         for (const { vulnId } of unchanged) {
           const finding = previousById.get(vulnId)!;
-          const { severity, cvssScore, summary, aliases } = detailsById.get(vulnId)!;
-          if (finding.severity !== severity || finding.cvssScore !== cvssScore || finding.summary !== summary ||
+          const { severity, cvssScore, summary, aliases, fixedVersion } = detailsById.get(vulnId)!;
+          const fixedVersionChanged = finding.fixedVersion !== fixedVersion;
+          if (fixedVersionChanged || finding.severity !== severity || finding.cvssScore !== cvssScore || finding.summary !== summary ||
               finding.aliases.length !== aliases.length || finding.aliases.some((alias, index) => alias !== aliases[index])) {
-            await repository.updateFindingDetails(finding, { severity, cvssScore, summary, aliases });
+            await repository.updateFindingDetails(finding, { severity, cvssScore, summary, aliases, fixedVersion });
+            if (fixedVersionChanged && !merges.has(vulnId)) rememberNotification({ ...finding, fixedVersion });
           }
         }
 
