@@ -17,9 +17,9 @@ Dependency-Track の主要機能を、AWS 上で「使っていないときの�
 2. コンポーネントの一覧と、OSV.dev による脆弱性の照合
 3. 日次の再スキャンと、新しい脆弱性が見つかったときの通知
 4. 本家と同じ三つのポートフォリオ画面: Components、Vulnerabilities、Vulnerability Audit（Finding ごとの分析と監査履歴）
-5. CVSS v3.x の基本スコアの計算
+5. CVSS v4.0 と v3.x の基本スコアの計算
 
-後回し: CycloneDX XML、SPDX、ポリシー評価、ライセンス違反、VEX、CVSS v4 のスコア、EPSS、KEV、SSO。CI から Finding を読む API も持たない（結果はメールと UI で確認する）。
+後回し: CycloneDX XML、SPDX、ポリシー評価、ライセンス違反、VEX、CVSS の脅威・環境スコア、EPSS、KEV、SSO。CI から Finding を読む API も持たない（結果はメールと UI で確認する）。
 
 ## 構成
 
@@ -68,7 +68,9 @@ Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は
 - `POST https://api.osv.dev/v1/querybatch` に purl を最大 1000 件ずつ送り、脆弱性 ID を得る
 - 詳細は `GET https://api.osv.dev/v1/vulns/{id}` で取り、`modified` が変わったときだけ更新する
 - バージョンを持たない purl は照合しない
-- 重大度は OSV の `database_specific.severity`（GHSA）を優先する。なければ CVSS v3.x のベクトルから基本スコアを計算して重大度を決め、どちらもなければ `UNKNOWN` とする。スコアは Finding にも写し、並べ替えに使う
+- 重大度は OSV の `database_specific.severity`（GHSA）を優先する。なければ CVSS のベクトルから基本スコアを計算して重大度を決め、どちらもなければ `UNKNOWN` とする。スコアは v4.0 を優先し、なければ v3.x を使う。Finding にも写し、並べ替えに使う
+- v4.0 の計算は FIRST の公式計算機（cvss-v4-calculator、BSD-2-Clause）の移植で、丸めも FIRST に合わせる。脅威・環境の評価項目は無視し、基本スコア（CVSS-B）だけを出す
+- 計算方法を変えたら `SCORING_VERSION` を上げる。解析のとき、古い版で計算されたキャッシュは OSV から取り直して計算し直し、open の Finding の重大度とスコアも更新する。移行スクリプトは要らない
 
 ## API
 
