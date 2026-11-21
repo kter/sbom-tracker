@@ -186,6 +186,7 @@ export class TrackerStack extends Stack {
       }),
     });
     const webUrl = `https://${customDomain?.domainName ?? distribution.distributionDomainName}`;
+    analyzeHandler.addEnvironment("WEB_URL", webUrl);
 
     const userPool = new cognito.UserPool(this, "UserPool", {
       selfSignUpEnabled: false,

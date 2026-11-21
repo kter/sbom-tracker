@@ -28,7 +28,7 @@ UI (S3+CloudFront) ──(Cognito ID token)──> API Gateway HTTP API ──> 
 GitHub Actions ──OIDC──> IAM role (s3:PutObject on sboms/*)
 GitHub Actions ──PutObject──> S3 (sboms/{projectId}/{uploadId}.json) ──event notification──> SQS (ingest) ──> Lambda (ingest) ──> SQS (analyze) ──> Lambda (analyze) ──> OSV.dev
 EventBridge Scheduler (daily) ──> Lambda (rescan-dispatch) ──> SQS (analyze)
-Lambda (analyze) ── 新規 finding ──> SNS topic（メール。Slack は MVP では扱わない）
+Lambda (analyze) ── 新規・再オープンの finding ──> SNS topic（メール。Slack は MVP では扱わない）
 ```
 
 ## パッケージ構成（npm workspaces）

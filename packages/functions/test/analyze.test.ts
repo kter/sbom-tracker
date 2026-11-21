@@ -64,7 +64,8 @@ describe("analyze", () => {
     expect(await db.repository.findingsForPurl("p1", secondPurl)).toMatchObject([{ vulnId: pysec, severity: "UNKNOWN" }]);
     expect(db.projects.get("p1")?.openFindingCount).toBe(2);
     expect(notify).toHaveBeenCalledExactlyOnceWith(
-      "SBOM Tracker: 2 newly opened findings", `p1 ${purl} ${ghsa} CRITICAL\np1 ${secondPurl} ${pysec} UNKNOWN`,
+      "[SBOM Tracker] 2 new findings in p1 (1 critical, 1 unknown)",
+      expect.stringContaining(`  CRITICAL      ${ghsa} (${cve})\n    ${purl}\n    GHSA summary\n\n  UNKNOWN       ${pysec} (${cve})\n    ${secondPurl}`),
     );
     expect(await db.repository.getVulnerability(pysec)).toMatchObject({ canonicalId: ghsa });
     const portfolio = createPortfolioService(db.repository);
@@ -89,8 +90,8 @@ describe("analyze", () => {
     expect(await db.repository.findingsForPurl("p1", purl)).toMatchObject([{ vulnId: ghsa, state: "open", aliases: [cve, pysec] }]);
     expect(db.projects.get("p1")?.openFindingCount).toBe(1);
     expect(notify.mock.calls).toEqual([
-      ["SBOM Tracker: 1 newly opened findings", `p1 ${purl} ${pysec} UNKNOWN`],
-      ["SBOM Tracker: 1 newly opened findings", `p1 ${purl} ${ghsa} UNKNOWN`],
+      ["[SBOM Tracker] 1 new finding in p1 (1 unknown)", expect.stringContaining(`  UNKNOWN       ${pysec} (${cve})\n    ${purl}`)],
+      ["[SBOM Tracker] 1 new finding in p1 (1 unknown)", expect.stringContaining(`  UNKNOWN       ${ghsa} (${cve})\n    ${purl}`)],
     ]);
     expect(await db.repository.listAuditTrail("p1", { purl, vulnId: ghsa })).toEqual([]);
     expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
@@ -209,9 +210,9 @@ describe("analyze", () => {
     expect(db.projects.get("p1")?.openFindingCount).toBe(2);
     expect(db.packages.get(purl)?.lastCheckedAt).toBe(timestamp);
     expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0]?.[1]).toContain(`p1 ${purl} returns LOW`);
-    expect(notify.mock.calls[0]?.[1]).not.toContain(" gone ");
-    expect(notify.mock.calls[0]?.[1]).not.toMatch(/^p1 .+ (reports|quiet-return|ignored) /m);
+    const p1Body = notify.mock.calls[0]?.[1].split("\n\np2 - ")[0];
+    expect(p1Body).toContain(`  LOW      3.1  returns  [reopened]\n    ${purl}`);
+    expect(p1Body).not.toMatch(/^  \w+ +(?:\d\.\d +)?(?:gone|reports|quiet-return|ignored)\b/m);
     expect(await analyze(event, dependencies)).toEqual({ batchItemFailures: [] });
     expect(notify).toHaveBeenCalledTimes(1);
   });
@@ -316,10 +317,35 @@ describe("analyze", () => {
     expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: "invalid" }] });
     expect(notify).toHaveBeenCalledTimes(1);
     const [subject, message] = notify.mock.calls[0]!;
-    expect(subject.length).toBeLessThanOrEqual(100);
-    expect(message.split("\n")).toHaveLength(51);
-    expect(message).toContain(`project-0 ${purl} new HIGH`);
-    expect(message).toMatch(/\.\.\.and 3 more$/);
+    expect(subject).toBe("[SBOM Tracker] 53 new findings in 52 projects (53 high)");
+    expect(message.match(/^  HIGH /gm)).toHaveLength(50);
+    expect(message).toContain(`project-0 - 2 findings (showing 1)\n\n  HIGH     9.8  new (CVE-2026-0000)\n    ${purl}`);
+    expect(message).toContain("...and 3 more findings. See the project pages above.");
+  });
+
+  it("includes project metadata and UI links and still sends when a project lookup throws", async () => {
+    const { db, notify, queryBatch, getVulnerability, dependencies, addProject } = setup();
+    const webUrl = "https://app.example.test";
+    await addProject("p1");
+    await addProject("p2");
+    db.projects.set("p1", { ...project("p1"), name: "whiskey", version: "1.0" });
+    getVulnerability.mockImplementation(async (id) => ({ id, modified: old, database_specific: { severity: "HIGH" } }));
+    queryBatch.mockResolvedValue(new Map([[purl, ["OSV-1", "OSV-2"]]]));
+    const getProject = vi.spyOn(db.repository, "getProject").mockImplementation(async (id) => {
+      if (id === "p2") throw new Error("Project lookup failed");
+      return db.projects.get(id);
+    });
+
+    expect(await analyze(sqs(["scan", { purls: [purl] }]), { ...dependencies, webUrl })).toEqual({ batchItemFailures: [] });
+    expect(getProject.mock.calls).toEqual([["p1"], ["p2"]]);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(
+      "[SBOM Tracker] 4 new findings in 2 projects (4 high)", expect.any(String),
+    );
+    const body = notify.mock.calls[0]?.[1];
+    expect(body).toContain(`whiskey (version 1.0) - 2 findings\n${webUrl}/projects/p1`);
+    expect(body).toContain(`p2 - 2 findings\n${webUrl}/projects/p2`);
+    expect(body).toContain(`${webUrl}/vulns/OSV-1`);
+    expect(body).toContain(`${webUrl}/audit`);
   });
 
   it("retries a reopen that races with a suppression update without sending the old notification", async () => {

@@ -3,13 +3,15 @@ import {
   DEFAULT_ANALYSIS, deriveSeverity, diffFindings, groupAliases, hasVersion, normalizePurl, SCORING_VERSION, SEVERITY_LEVELS,
 } from "@sbom-tracker/core";
 import type { OsvClient } from "@sbom-tracker/core";
-import type { Finding, TrackerRepository, Vulnerability } from "../repository.js";
+import type { Finding, Project, TrackerRepository, Vulnerability } from "../repository.js";
+import { formatFindingsNotification } from "./notification.js";
 import { processBatch } from "./queue.js";
 
 interface Dependencies {
   repository: TrackerRepository;
   osv: OsvClient;
   notify: (subject: string, message: string) => Promise<void>;
+  webUrl?: string;
   now: () => Date;
   id: () => string;
 }
@@ -43,16 +45,8 @@ function readPurls(body: string): string[] {
   return [...purls];
 }
 
-function notificationBody(pending: PendingNotification[]) {
-  const lines = pending.slice(0, 50).map(({ finding: { projectId, purl, vulnId, severity } }) =>
-    `${projectId} ${purl} ${vulnId} ${severity}`.replace(/[\r\n]/g, " "),
-  );
-  if (pending.length > 50) lines.push(`...and ${pending.length - 50} more`);
-  return lines.join("\n");
-}
-
 export async function analyze(
-  event: SQSEvent, { repository, osv, notify, now, id }: Dependencies,
+  event: SQSEvent, { repository, osv, notify, now, id, webUrl }: Dependencies,
 ): Promise<SQSBatchResponse> {
   const pending = new Map<string, PendingNotification>();
   const vulnerabilities = new Map<string, Vulnerability>();
@@ -205,7 +199,19 @@ export async function analyze(
   if (notifications.length) {
     let published = false;
     try {
-      await notify(`SBOM Tracker: ${notifications.length} newly opened findings`, notificationBody(notifications));
+      const findings = notifications.map(({ finding }) => finding);
+      const projectIds = new Set(findings.map(({ projectId }) => projectId));
+      const projects = new Map<string, Project>();
+      await Promise.all([...projectIds].map(async (projectId) => {
+        try {
+          const project = await repository.getProject(projectId);
+          if (project) projects.set(projectId, project);
+        } catch (error) {
+          console.error("Could not load project for notification", projectId, error);
+        }
+      }));
+      const { subject, body } = formatFindingsNotification(findings, projects, webUrl);
+      await notify(subject, body);
       published = true;
     } catch (error) {
       console.error("SNS publish failed", error);
