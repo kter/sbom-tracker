@@ -108,7 +108,9 @@ export class TrackerStack extends Stack {
     }
 
     // Messages land in a DLQ only after five failed attempts, so any message there needs a look.
-    for (const [id, { dlq }] of [["Ingest", ingest], ["Analyze", analyze]] as const) {
+    // Each alarm costs $0.10 a month; set the context value dlqAlarms to false to leave them out.
+    const dlqAlarms = String(this.node.tryGetContext("dlqAlarms") ?? true) !== "false";
+    for (const [id, { dlq }] of dlqAlarms ? [["Ingest", ingest], ["Analyze", analyze]] as const : []) {
       const alarm = dlq.metricApproximateNumberOfMessagesVisible({ period: Duration.minutes(5), statistic: "Maximum" })
         .createAlarm(this, `${id}DLQAlarm`, {
           alarmDescription: `Messages in the ${id} dead-letter queue. Check the ${id} Lambda logs.`,

@@ -2,6 +2,7 @@
   "app": "node --import tsx bin/app.ts",
   "context": {
     "cognitoDomainPrefix": "sbom-tracker-dev",
+    "dlqAlarms": false,
     "domainName": "sbom-tracker.dev.devtools.site",
     "hostedZoneId": "Z10172453BI2WPR9N2H36",
     "hostedZoneName": "dev.devtools.site",

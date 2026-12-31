@@ -296,6 +296,13 @@ describe("TrackerStack", () => {
     expect(alarmedQueues).toEqual(dlqIds);
   });
 
+  it("creates no alarms when dlqAlarms is false", () => {
+    for (const dlqAlarms of [false, "false"]) {
+      const app = new App({ context: { ...testContext, dlqAlarms } });
+      Template.fromStack(new TrackerStack(app, "WithoutAlarms")).resourceCountIs("AWS::CloudWatch::Alarm", 0);
+    }
+  });
+
   it("schedules Rescan for 18:00 UTC every day", () => {
     template.hasResourceProperties("AWS::Scheduler::Schedule", {
       ScheduleExpression: "cron(0 18 * * ? *)",

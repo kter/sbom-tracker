@@ -39,6 +39,7 @@ NOTIFY_EMAIL=<通知先のメールアドレス> npm run deploy
 | キー | dev の値 | 意味 |
 |---|---|---|
 | `cognitoDomainPrefix` | `sbom-tracker-dev` | Cognito のログイン画面のドメイン。リージョン内で一意 |
+| `dlqAlarms` | `false` | DLQ の CloudWatch アラームを作るか。省略すると作る。dev では費用を抑えるために作らない |
 | `domainName` | `sbom-tracker.dev.devtools.site` | UI のドメイン。API は `api.` を前に付けたもの |
 | `hostedZoneId` / `hostedZoneName` | `dev.devtools.site` のゾーン | DNS レコードと、API 用証明書の DNS 検証に使う |
 | `webCertificateArn` | `*.dev.devtools.site` の証明書（us-east-1） | CloudFront 用。dev の他のアプリと共用 |
@@ -81,7 +82,7 @@ aws cognito-idp admin-create-user --profile dev --region ap-northeast-1 \
 
 ### 処理できなかったメッセージ
 
-取り込みと解析のキューには DLQ を付けてある。5 回失敗したメッセージは DLQ に移る。DLQ にメッセージが入ると CloudWatch のアラームが鳴り、通知と同じ SNS トピックからメールが届く。DLQ が空に戻ったときにもメールが届く。
+取り込みと解析のキューには DLQ を付けてある。5 回失敗したメッセージは DLQ に移る。`dlqAlarms` が有効な環境では、DLQ にメッセージが入ると CloudWatch のアラームが鳴り、通知と同じ SNS トピックからメールが届く。DLQ が空に戻ったときにもメールが届く。dev ではアラームを作らないので、次のコマンドで確かめる。
 
 ```bash
 aws sqs get-queue-attributes --profile dev --region ap-northeast-1 \
